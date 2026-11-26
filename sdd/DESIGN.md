@@ -135,7 +135,8 @@ flowchart TD
 
 - **Operation dispatcher:** finds the handler of the operation and checks the request against the grant entries of the operation. See flow 7.2.
 - **Container runner:** creates the containers of `run-container`. It applies the fixed constraints of section 6.1.3. It pulls a missing image of a granted repository. See flow 7.4.
-- **Image exporter:** exports an image to a temporary tar file for a mount source `image:<id>`. It deletes the file when the container stops.
+- **Image exporter:** exports an image to a tar file for a mount source `image:<id>`. It deletes the file when the container stops.
+  The file is in the state folder of the unit, `/var/lib/gustaw-hostops/exports/`, because the Docker Engine must see it. A private `/tmp` of the unit is not visible to the Docker Engine.
 - **Host job runner:** runs the slow operations in transient systemd units: `update-compose-services`, `run-deploy-script` and `upgrade-packages`.
 - **Event watcher:** sends the Docker events of the granted containers to a caller of `watch-containers`.
 - **Container control:** starts, stops and restarts a granted container. It reads a granted file from a container.
@@ -186,7 +187,7 @@ The fixed constraints of `run-container` apply to each container that `hostops` 
 - Never run as root. The default user is the UID of the caller.
 - Make each bind mount non-recursive.
 - Use the entrypoint of the image.
-- Set the labels only in `hostops`. Ignore labels in the request.
+- Set the labels only in `hostops`. Ignore labels in the request. Set the label `gustaw.hostops.caller` to the identity of the caller. Use it to count the running containers of a caller and to remove the containers after a restart of `hostops`.
 - Limit the memory to `RUN_MEMORY_MAX` (2 GiB), the process count to `RUN_PIDS_MAX` (256) and the running containers of a caller to `RUN_CONCURRENT_MAX` (1).
 - Stop the container after `timeout_s`. The default is `RUN_TIMEOUT_DEFAULT` (900 s).
 - Refuse a mount source that is, or contains, the Docker socket, the containerd socket or `/run/gustaw`.
@@ -310,16 +311,22 @@ The grant entry matches the request when all these are true:
 
 1. The deployer runs `sudo ./install.sh` from the project.
 2. `install.sh` checks `systemd-analyze has-tpm2`. If the result is not complete, it stops and gives the package to install. It installs no package.
-3. `install.sh` makes the system user and group `gustaw`, if they do not exist.
+3. `install.sh` makes the system user `gustaw` and its group, if they do not exist:
+   - with a home folder of mode `0750`, a locked password, and no `docker` or `sudo` group;
+   - with the deployer (`SUDO_USER`) in the group `gustaw`, so that the deployer can read the files of `gustaw`;
+   - with the sudoers drop-in `/etc/sudoers.d/gustaw`: the deployer can run commands as `gustaw` without a password. Check the file with `visudo -c`.
+
+   The deployer adds an SSH key for `gustaw` by hand, e.g. for VS Code. The README gives the steps.
 4. `install.sh` copies the code into the root-owned folder `/opt/gustaw_vaultkeeper/` and makes its venv there.
 5. `install.sh` copies `config/vaultkeeper.yaml` of the deployment project to `/etc/gustaw_vaultkeeper/vaultkeeper.yaml`.
    From its vault list, it writes a unit drop-in with the `BindReadOnlyPaths=` and the `LoadCredentialEncrypted=` of each vault.
 6. `install.sh` installs the systemd units and the folder `/run/gustaw`.
 7. For each configured vault that has no key of `vaultkeeper`:
    1. Make a random key passphrase. Encrypt it with `systemd-creds encrypt --with-key=host+tpm2` into `/etc/credstore.encrypted/`.
-   2. Make a new clone key, encrypted with the passphrase. Write it into the vault clone, mode `0644`.
+   2. Make a new clone key, encrypted with the passphrase. Write it into the vault clone, mode `0644`, owned by the owner of the vault clone.
+      A root process without capabilities cannot read a file of mode `0600` of the deployer.
       Its provider line names the credential: `credstore-provider: systemd-creds <credential name>`.
-   3. Request the enrolment of the recipient of `vaultkeeper`.
+   3. Request the enrolment of the recipient of `vaultkeeper`. Do not commit or push in the vault clone. Give the deployer the next steps.
 8. The deployer approves each enrolment from another clone, with the `credentials` skill.
 9. `install.sh` starts or restarts the units.
 
@@ -435,6 +442,8 @@ A stream operation (`run-container`, `watch-containers`) sends one frame for eac
 | `/etc/systemd/system/gustaw-vaultkeeper.service`, `gustaw-hostops.service` | root | The units. |
 | `/etc/gustaw_vaultkeeper/vaultkeeper.yaml` | root | The vault list of vaultkeeper. See flow 7.5. |
 | `/run/gustaw/` | root:gustaw | The sockets `vaultkeeper.sock` and `hostops.sock`, mode `0660`, group `gustaw`. The socket units make them. |
+| `/var/lib/gustaw-hostops/exports/` | root, `0700` | The image tar files of `run-container`. |
+| `/etc/sudoers.d/gustaw` | root, `0440` | The deployer can run commands as `gustaw`. |
 | `/etc/credstore.encrypted/<credential>.cred` | root, `0600` | One key passphrase for each vault, encrypted with `host+tpm2`. |
 | `<vault home>/clone.<recipient>.key` | deployer, `0644` | The clone key of `vaultkeeper`, encrypted with the passphrase. Gitignored in the vault. |
 | `<deploy folder>/<daemon>-grants*.yaml` | deployer | The grants of a client. |
@@ -513,13 +522,16 @@ The project has no ADRs. The decisions are in [ADL.md](ADL.md).
   - `credstore`: the `systemd-creds` provider, the selection of the recipient, and an optional "no access log".
   - The reference `secrets_proxy.py` and its copies: the `vaultkeeper` provider.
   - The docker-deployment rule: the service user variant, the secrets section, and the copy of the grants files in `prepare.sh`.
-  - The `deploy.sh` template: accept root and run again as the owner of the deploy folder.
+  - The `deploy.sh` template: accept root and run again with `runuser` as the owner of the deploy folder (from `stat`). Stop if a user other than root and the owner runs it.
   - `security_scanner`: replace the privileged executor with `hostops` operations.
   - `agent_broker`: replace the Docker socket with `hostops` operations.
-- Verify on the target host:
-  - A connection to a socket through a read-only bind mount works.
-  - `BindReadOnlyPaths=` of a path under `/home` works with `ProtectHome=yes`.
-  - A host scan as `gustaw` finds almost the same packages as a scan as root.
+  - The deployment project: `config/vaultkeeper.yaml` for the target host.
+  - Install the TPM2 library on the target host (`libtss2-rc`). `systemd-analyze has-tpm2` gives `partial` without it.
+- Verified on the target host:
+  - A connection to a socket through a read-only bind mount works, from a systemd unit and from a container.
+  - A unit with root, an empty capability set, `ProtectHome=yes`, `ProtectSystem=strict`, `SystemCallFilter=@system-service` and `IPAddressDeny=any` reads a `BindReadOnlyPaths=` of a vault clone under `/home`. It reads files of mode `0664`, but not of mode `0600`. It cannot see `/home`. It can use the Docker API.
+  - `docker update` cannot change the labels of a container.
+- Verify after the installation: a host scan as `gustaw` finds almost the same packages as a scan as root (STP M-04).
 
 ## 12. Default values
 

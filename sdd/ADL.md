@@ -42,3 +42,8 @@ The log of the decisions that change the design. Write one line for each decisio
 - 20261126-21 Nestor c73cb944d8c5 Refuse run-container mount sources that contain the Docker socket, the containerd socket or /run/gustaw
 - 20261126-22 Nestor c73cb944d8c5 Name the systemd credential of a vaultkeeper key in its credstore provider line
 - 20261126-23 Nestor c73cb944d8c5 Give only vaultkeeper a configuration file and keep the hostops limits as constants in its code
+- 20261127-01 Nestor b8f05caf7b31 Show vaultkeeper only the deploy root of the deployer under /home, at its real path, with ProtectHome=tmpfs
+- 20261127-02 Nestor b8f05caf7b31 Refuse a run-container mount source that a container can write directly or through a parent folder
+- 20261127-03 Nestor b8f05caf7b31 Refuse a caller that runs with UID 0 or GID 0, or that has neither no-new-privileges nor CapDrop ALL
+- 20261127-04 Nestor b8f05caf7b31 Limit the CPUs of run-container containers and give them no Docker log
+- 20261127-05 Nestor b8f05caf7b31 Count the running containers of a caller through their hostops labels in Docker

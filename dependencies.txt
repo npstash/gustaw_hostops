@@ -1,0 +1,8 @@
+# Folders of the shareable submodules that gustaw_vaultkeeper uses (rule submodule-dependencies of maya-agent-kit).
+# The layouts: the install folder /opt/gustaw_vaultkeeper with the auth tool in ./maya (install.sh), this
+# project in projects/gustaw/ of a workspace, and a clone next to it.
+[maya-agent-kit]
+./maya
+../../../maya
+../maya
+../maya-agent-kit

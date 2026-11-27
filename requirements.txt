@@ -1,0 +1,4 @@
+# Pinned runtime dependencies (DESIGN 9.3). cryptography is for credstore of maya-agent-kit (tools/auth).
+PyYAML==6.0.3
+docker==7.2.0
+cryptography==50.0.2

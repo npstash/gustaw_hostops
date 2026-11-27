@@ -1,0 +1,48 @@
+# hostops (DESIGN 5.3 and 9.2): root with the hardening that its operations allow. The slow operations
+# run in transient units (systemd-run): they do not get this hardening.
+[Unit]
+Description=gustaw hostops: host and Docker operations for the gustaw services
+Requires=gustaw-hostops.socket
+After=gustaw-hostops.socket docker.service
+
+[Service]
+Type=simple
+User=root
+ExecStart=/opt/gustaw_vaultkeeper/.venv/bin/python /opt/gustaw_vaultkeeper/src/main.py hostops
+Restart=on-failure
+RestartSec=5s
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+# CAP_DAC_READ_SEARCH: read the grants files and deploy.sh in the deploy folders of other users.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+AmbientCapabilities=
+NoNewPrivileges=yes
+
+# File system: read-only, except the state folder with the image tar files.
+ProtectSystem=strict
+ProtectHome=read-only
+StateDirectory=gustaw-hostops
+StateDirectoryMode=0700
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+UMask=0077
+
+# Network: only Unix sockets (the Docker API, systemd and the own socket). Docker pulls the images itself.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

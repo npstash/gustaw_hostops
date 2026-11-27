@@ -39,7 +39,7 @@
 ## QAS-004 — Caller that is not a compose container
 
 - **Quality attribute:** Security (authentication)
-- **Source of stimulus:** A host process, or a container that hostops created
+- **Source of stimulus:** A host process, a container that hostops created, or a container that runs as root or can get privileges
 - **Stimulus:** Connects to a daemon socket and sends a request
 - **Environment:** Normal operation
 - **Artifact:** Peer identification of both daemons
@@ -90,13 +90,13 @@
 
 | ID | Attribute | Measure | ADR | Test |
 | :-: | :-: | :-: | :-: | :-: |
-| QAS-001 | Confidentiality | No secret, same error for unknown and ungranted | n/a | **MISSING:** |
-| QAS-002 | Security (privilege limit) | 0 containers created | n/a | **MISSING:** |
-| QAS-003 | Integrity | 0 requests allowed | n/a | **MISSING:** |
-| QAS-004 | Security (authentication) | 0 requests allowed | n/a | **MISSING:** |
+| QAS-001 | Confidentiality | No secret, same error for unknown and ungranted | n/a | `tests/qas/test_ungranted_credential.py` |
+| QAS-002 | Security (privilege limit) | 0 containers created | n/a | `tests/qas/test_combined_entries.py` |
+| QAS-003 | Integrity | 0 requests allowed | n/a | `tests/qas/test_grants_tamper.py` |
+| QAS-004 | Security (authentication) | 0 requests allowed | n/a | `tests/qas/test_non_compose_caller.py`, M-01 |
 | QAS-005 | Confidentiality at rest | 0 passphrases decrypted | n/a | M-02 |
 | QAS-006 | Confidentiality in memory | 0 core dumps | n/a | M-03 |
-| QAS-007 | Modifiability | New system available without restart | n/a | **MISSING:** |
+| QAS-007 | Modifiability | New system available without restart | n/a | `tests/qas/test_vault_update.py` |
 
 ## Default values
 

@@ -13,7 +13,7 @@ from gustaw_vaultkeeper.hostops.container_control import ContainerControl, conta
 from gustaw_vaultkeeper.hostops.container_runner import ContainerRunner
 from gustaw_vaultkeeper.hostops.event_watcher import EventWatcher
 from gustaw_vaultkeeper.hostops.host_jobs import HostJobRunner
-from gustaw_vaultkeeper.hostops.run_request import covering_entry, parse_run_request
+from gustaw_vaultkeeper.hostops.run_request import SourceCheck, covering_entry, parse_run_request
 from gustaw_vaultkeeper.identity import Identity
 from gustaw_vaultkeeper.protocol import (Failed, InvalidRequest, JsonObject, Refused, RequestError, ok, only_fields,
                                          text, text_list)
@@ -48,8 +48,9 @@ Operation = Callable[[_Context], None]
 
 class OperationDispatcher(RequestHandler):
     def __init__(self, grants: GrantsLoader, engine: DockerEngine, state: DockerState, runner: ContainerRunner,
-                 jobs: HostJobRunner, audit: AuditLog) -> None:
+                 jobs: HostJobRunner, audit: AuditLog, *, sources: SourceCheck) -> None:
         self._grants = grants
+        self._sources = sources
         self._engine = engine
         self._state = state
         self._runner = runner
@@ -67,6 +68,7 @@ class OperationDispatcher(RequestHandler):
             "update-compose-services": self._update_compose_services,
             "run-deploy-script": self._run_deploy_script,
             "upgrade-packages": self._upgrade_packages,
+            "autoremove-packages": self._autoremove_packages,
         }
         if set(self._operations) != set(HOSTOPS_SCHEMA):
             raise RuntimeError("the operations and the grants schema of hostops differ")
@@ -163,6 +165,7 @@ class OperationDispatcher(RequestHandler):
         request = parse_run_request(context.request)
         context.details.update(request.power())
         _, user = covering_entry(request, context.grants.runs, context.identity)
+        self._sources.check(request)
         context.details["user"] = f"{user[0]}:{user[1]}"
         try:
             code = self._runner.run(request, context.identity, user, context.conn)
@@ -205,5 +208,16 @@ class OperationDispatcher(RequestHandler):
             raise Refused("the operation is not granted")
         result = self._jobs.run("upgrade-packages", host_jobs.upgrade_command(packages),
                                 environment=host_jobs.UPGRADE_ENVIRONMENT)
-        context.details["exit_code"] = result["exit_code"]
+        self._send_package_result(context, result)
+
+    def _autoremove_packages(self, context: _Context) -> None:
+        self._flag(context)
+        result = self._jobs.run("autoremove-packages", host_jobs.autoremove_command(),
+                                environment=host_jobs.UPGRADE_ENVIRONMENT)
+        self._send_package_result(context, result)
+
+    def _send_package_result(self, context: _Context, result: JsonObject) -> None:
+        """Add reboot_required: the reboot marker of apt after the job."""
+        result["reboot_required"] = self._jobs.reboot_required()
+        context.details.update(exit_code=result["exit_code"], reboot_required=result["reboot_required"])
         context.conn.send(ok(result))

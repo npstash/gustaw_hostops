@@ -8,11 +8,13 @@ import stat
 import subprocess
 import uuid
 from collections.abc import Callable, Mapping
+from pathlib import Path
 
 import yaml
 
-from gustaw_vaultkeeper.constants import (CALLER_LABEL, COMPOSE_FILE_SIZE_MAX, COMPOSE_FILES_LABEL, COMPOSE_FOLDER_LABEL,
-                                          COMPOSE_PROJECT_LABEL, JOB_OUTPUT_MAX, JOB_TIMEOUT_S)
+from gustaw_vaultkeeper.constants import (APT_LOCK_TIMEOUT_S, CALLER_LABEL, COMPOSE_FILE_SIZE_MAX, COMPOSE_FILES_LABEL, COMPOSE_FOLDER_LABEL,
+                                          COMPOSE_PROJECT_LABEL, JOB_OUTPUT_MAX, JOB_TIMEOUT_S,
+                                          REBOOT_REQUIRED_FILE)
 from gustaw_vaultkeeper.docker_engine import DockerEngine, EngineError
 from gustaw_vaultkeeper.docker_state import DockerState
 from gustaw_vaultkeeper.grants import check_tree, is_clean_absolute, writable_by_others, writable_mount
@@ -38,8 +40,13 @@ def run_capped(argv: list[str]) -> tuple[int, bytes]:
 
 
 class HostJobRunner:
-    def __init__(self, runner: Runner = run_capped) -> None:
+    def __init__(self, runner: Runner = run_capped, reboot_file: Path = REBOOT_REQUIRED_FILE) -> None:
         self._runner = runner
+        self._reboot_file = reboot_file
+
+    def reboot_required(self) -> bool:
+        """True if the reboot marker of apt exists on the host."""
+        return os.path.exists(self._reboot_file)
 
     def command(self, name: str, command: list[str], working_directory: str | None = None,
                 environment: Mapping[str, str] | None = None) -> list[str]:
@@ -63,7 +70,7 @@ class HostJobRunner:
         return {"exit_code": code, "output": output.decode("utf-8", errors="replace")}
 
 
-# -- upgrade-packages ------------------------------------------------------------------------
+# -- upgrade-packages and autoremove-packages -----------------------------------------------------
 
 def package_names(value: object) -> list[str]:
     if not isinstance(value, list) or not value or not all(isinstance(n, str) and PACKAGE.fullmatch(n) for n in value):
@@ -71,12 +78,25 @@ def package_names(value: object) -> list[str]:
     return [str(n) for n in value]
 
 
+APT_LOCK = f"DPkg::Lock::Timeout={APT_LOCK_TIMEOUT_S}"
+APT_OPTIONS = ["-y", "-o", APT_LOCK, "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
+
+UPGRADE_SCRIPT = f'apt-get -o {APT_LOCK} update && exec apt-get install --only-upgrade "$@"'
+"""Update the package lists, then upgrade. The package names are arguments of the script, not script text."""
+
+
 def upgrade_command(packages: list[str]) -> list[str]:
-    return ["apt-get", "install", "--only-upgrade", "-y", "-o", "Dpkg::Options::=--force-confdef",
-            "-o", "Dpkg::Options::=--force-confold", *packages]
+    """One job: apt-get update, then apt-get install --only-upgrade of the packages (DESIGN 6.1.3)."""
+    return ["/bin/sh", "-c", UPGRADE_SCRIPT, "upgrade-packages", *APT_OPTIONS, *packages]
 
 
-UPGRADE_ENVIRONMENT = {"DEBIAN_FRONTEND": "noninteractive"}
+def autoremove_command() -> list[str]:
+    """Remove the packages that apt marks as removable, with their configuration files (DESIGN 6.1.3)."""
+    return ["apt-get", "autoremove", "--purge", *APT_OPTIONS]
+
+
+UPGRADE_ENVIRONMENT = {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l", "NEEDRESTART_SUSPEND": "1"}
+"""No dialog of debconf. needrestart only lists the services to restart, and does not run during the job."""
 
 
 # -- run-deploy-script -------------------------------------------------------------------------
@@ -322,4 +342,4 @@ def compose_commands(project: str, folder: str, files: list[str], services: list
     base = ["docker", "compose", "--project-name", project, "--project-directory", folder]
     for path in files:
         base += ["--file", path]
-    return [base + ["pull", *services], base + ["up", "--detach", *services]]
+    return [base + ["pull", *services], base + ["up", "--detach", "--no-deps", *services]]

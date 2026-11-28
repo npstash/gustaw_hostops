@@ -19,6 +19,7 @@ from gustaw_vaultkeeper.hostops.container_runner import ContainerRunner
 from gustaw_vaultkeeper.hostops.dispatcher import OperationDispatcher
 from gustaw_vaultkeeper.hostops.host_jobs import HostJobRunner
 from gustaw_vaultkeeper.hostops.image_exporter import ImageExporter
+from gustaw_vaultkeeper.hostops.run_request import SourceCheck
 from gustaw_vaultkeeper.peer import PeerIdentification
 from gustaw_vaultkeeper.protocol import JsonObject
 from gustaw_vaultkeeper.server import RequestHandler, SocketServer, bound_listener
@@ -83,7 +84,7 @@ def hostops(tmp_path: Path, engine: FakeDockerEngine, peer: FakePeerSource | Non
     audit = AuditLines("hostops")
     dispatcher = OperationDispatcher(GrantsLoader("hostops", HOSTOPS_SCHEMA, state), engine, state,
                                      ContainerRunner(engine, ImageExporter(engine, tmp_path / "exports")),
-                                     HostJobRunner(FakeJobs()), audit.log)
+                                     HostJobRunner(FakeJobs()), audit.log, sources=SourceCheck(False))
     daemon = Daemon("hostops.sock", engine, peer or FakePeerSource(), dispatcher, audit)
     try:
         yield daemon

@@ -1,6 +1,8 @@
 """Unit tests of run-container: the check against one grant entry and the fixed constraints (DESIGN 6.1.3 and 7.4)."""
 from __future__ import annotations
 
+import json
+import os
 import socket
 import threading
 from collections.abc import Callable, Iterator
@@ -16,7 +18,7 @@ from gustaw_vaultkeeper.hostops.container_runner import ContainerRunner
 from gustaw_vaultkeeper.hostops.dispatcher import OperationDispatcher
 from gustaw_vaultkeeper.hostops.host_jobs import HostJobRunner
 from gustaw_vaultkeeper.hostops.image_exporter import ImageExporter
-from gustaw_vaultkeeper.hostops.run_request import covering_entry, parse_run_request
+from gustaw_vaultkeeper.hostops.run_request import SOCKETS, SourceCheck, covering_entry, parse_run_request
 from gustaw_vaultkeeper.identity import Identity
 from gustaw_vaultkeeper.protocol import InvalidRequest, JsonObject, Refused, RequestError
 from gustaw_vaultkeeper.server import Connection
@@ -35,6 +37,12 @@ run-container:
     mounts:
       - {source: /srv/work, mode: rw}
       - {source: /var/run, mode: rw}
+    max_timeout_s: 60
+  - image: ghcr.io/x/host-scan
+    networks: [none]
+    mounts:
+      - {source: /, mode: ro}
+      - {source: /run, mode: ro}
     max_timeout_s: 60
 """
 ENTRY_1 = RunGrant("ghcr.io/x/scanner", None, ("scan-net",), (MountGrant("/srv/data", "ro"), MountGrant("image:*", "ro")), 600)
@@ -124,6 +132,23 @@ def no_timer(seconds: float, action: Callable[[], None]) -> Callable[[], None]:
     return lambda: None
 
 
+LINKS = {"/var/run": "/run", "/srv/to-run": "/run", "/srv/sockets": "/var/lib/sockets"}
+"""The symbolic links of the fake file system: link -> target."""
+
+
+def fake_realpath(path: str) -> str:
+    """os.path.realpath on the fake file system of LINKS."""
+    for link, target in LINKS.items():
+        if path == link or path.startswith(link + "/"):
+            return fake_realpath(target + path[len(link):])
+    return path
+
+
+def fake_stat(devices: dict[str, int]) -> Callable[[str], os.stat_result]:
+    """os.stat that gives only the device ID of each path."""
+    return lambda path: os.stat_result((0, 0, devices[path], 0, 0, 0, 0, 0, 0, 0))
+
+
 @pytest.fixture
 def setup(tmp_path: Path) -> Iterator[tuple[FakeDockerEngine, OperationDispatcher, AuditLines, Identity]]:
     folder = tmp_path / "deploy"
@@ -135,7 +160,7 @@ def setup(tmp_path: Path) -> Iterator[tuple[FakeDockerEngine, OperationDispatche
     audit = AuditLines("hostops")
     runner = ContainerRunner(engine, ImageExporter(engine, tmp_path / "exports"), start_timer=no_timer)
     dispatcher = OperationDispatcher(GrantsLoader("hostops", HOSTOPS_SCHEMA, state), engine, state, runner,
-                                     HostJobRunner(FakeJobs()), audit.log)
+                                     HostJobRunner(FakeJobs()), audit.log, sources=SourceCheck(False, fake_realpath))
     yield engine, dispatcher, audit, identity(str(folder))
 
 
@@ -320,13 +345,64 @@ def test_timeout_kills_the_container(tmp_path: Path) -> None:
     assert timers == [300.0] and ("kill", "run1") in engine.calls
 
 
-def test_forbidden_sources_are_refused() -> None:
-    entry = RunGrant("ghcr.io/x/scanner", None, ("scan-net",),
-                     (MountGrant("/run", "ro"), MountGrant("/var/run/docker.sock", "ro"), MountGrant("/", "ro")), 600)
-    for source in ("/run", "/var/run/docker.sock", "/"):
-        req = parse_run_request(request(mounts=[{"source": source, "target": "/x", "mode": "ro"}]))
-        with pytest.raises(Refused, match="socket"):
-            covering_entry(req, [entry], CALLER)
+def host_scan(source: str) -> JsonObject:
+    return {"image": "ghcr.io/x/host-scan:1", "network": "none", "timeout_s": 60,
+            "mounts": [{"source": source, "target": "/host", "mode": "ro"}]}
+
+
+@pytest.mark.parametrize("source", ["/run", "/run/x", "/var/run", "/var/run/docker.sock", "/srv/to-run"])
+def test_sources_in_run_are_refused(source: str) -> None:
+    with pytest.raises(Refused, match="is in /run"):
+        SourceCheck(False, fake_realpath).check(parse_run_request(request(**host_scan(source))))
+
+
+def test_link_to_run_is_refused(tmp_path: Path) -> None:
+    """The default check follows a real symbolic link."""
+    (tmp_path / "link").symlink_to("/run")
+    with pytest.raises(Refused, match="is in /run"):
+        SourceCheck(False).check(parse_run_request(request(**host_scan(str(tmp_path / "link")))))
+
+
+def test_source_check_follows_the_grant_check(
+        setup: tuple[FakeDockerEngine, OperationDispatcher, AuditLines, Identity]) -> None:
+    engine, dispatcher, audit, caller = setup
+    with pytest.raises(Refused):
+        run(dispatcher, caller, **host_scan("/run"))
+    with pytest.raises(Refused):              # not in the grant entry: the grant check refuses it first
+        run(dispatcher, caller, **host_scan("/run/x"))
+    reasons = [json.loads(line.removeprefix("AUDIT "))["details"]["reason"] for line in audit.lines]
+    assert reasons == ["the mount source /run is in /run", "no single grant entry covers the request"]
+    assert engine.created == []
+
+
+def test_root_is_allowed_with_a_separate_run() -> None:
+    check = SourceCheck.at_start(fake_stat({"/": 1, "/run": 2}), fake_realpath)
+    assert check.root_bind_unsafe is False
+    check.check(parse_run_request(request(**host_scan("/"))))
+
+
+def test_root_is_allowed_by_the_dispatcher(
+        setup: tuple[FakeDockerEngine, OperationDispatcher, AuditLines, Identity]) -> None:
+    engine, dispatcher, _, caller = setup
+    engine.images["ghcr.io/x/host-scan:1"] = {"Id": "sha256:" + "6" * 64}
+    run(dispatcher, caller, **host_scan("/"))
+    host = engine.created[0]["HostConfig"]
+    assert isinstance(host, dict) and isinstance(host["Mounts"], list)
+    assert host["Mounts"][0]["Source"] == "/" and host["Mounts"][0]["BindOptions"] == {"NonRecursive": True}
+
+
+@pytest.mark.parametrize("devices, sockets", [
+    ({"/": 1, "/run": 1}, SOCKETS),                                     # /run is not a separate mount
+    ({"/": 1, "/run": 2}, ("/srv/sockets/docker.sock", SOCKETS[1])),    # a socket is not under /run
+])
+def test_root_is_refused_when_unsafe(devices: dict[str, int], sockets: tuple[str, ...],
+                                     capsys: pytest.CaptureFixture[str]) -> None:
+    check = SourceCheck.at_start(fake_stat(devices), fake_realpath, sockets)
+    assert check.root_bind_unsafe is True
+    assert "warning" in capsys.readouterr().err
+    with pytest.raises(Refused, match="mount source / is refused"):
+        check.check(parse_run_request(request(**host_scan("/"))))
+    check.check(parse_run_request(request(**host_scan("/srv/data"))))     # other sources stay allowed
 
 
 def test_each_image_is_exported_once(setup: tuple[FakeDockerEngine, OperationDispatcher, AuditLines, Identity]) -> None:

@@ -24,13 +24,17 @@ EVENTS_RETRY_S: Final[float] = 5.0               # s: the wait before the Docker
 DOCKER_TIMEOUT_S: Final[int] = 60                # s: the timeout of a Docker Engine API call that is not a stream
 STREAM_TIMEOUT_S: Final[int] = 86400             # s: the read timeout of a stream, e.g. the output of a container
 STOP_TIMEOUT_S: Final[int] = 10                  # s: the wait of a container stop before Docker kills it
+APT_LOCK_TIMEOUT_S: Final[int] = 900             # s: the wait of apt for a lock of apt or dpkg (DPkg::Lock::Timeout)
 
 # Paths on the target host (DESIGN 8.3).
 SOCKET_FOLDER: Final[Path] = Path("/run/gustaw")
 EXPORTS_FOLDER: Final[Path] = Path("/var/lib/gustaw-hostops/exports")
 CONFIG_FILE: Final[Path] = Path("/etc/gustaw_vaultkeeper/vaultkeeper.yaml")
 VAULT_MOUNT_ROOT: Final[Path] = Path("/run/gustaw-vaultkeeper/vaults")   # BindReadOnlyPaths= target of each vault
-DOCKER_URL: Final[str] = "unix:///run/docker.sock"
+DOCKER_SOCKET: Final[str] = "/run/docker.sock"
+DOCKER_URL: Final[str] = "unix://" + DOCKER_SOCKET
+CONTAINERD_SOCKET: Final[str] = "/run/containerd/containerd.sock"
+REBOOT_REQUIRED_FILE: Final[Path] = Path("/run/reboot-required")   # apt writes it when a package needs a reboot
 
 # Labels.
 CALLER_LABEL: Final[str] = "gustaw.hostops.caller"

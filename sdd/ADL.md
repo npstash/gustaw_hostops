@@ -47,3 +47,10 @@ The log of the decisions that change the design. Write one line for each decisio
 - 20261127-03 Nestor b8f05caf7b31 Refuse a caller that runs with UID 0 or GID 0, or that has neither no-new-privileges nor CapDrop ALL
 - 20261127-04 Nestor b8f05caf7b31 Limit the CPUs of run-container containers and give them no Docker log
 - 20261127-05 Nestor b8f05caf7b31 Count the running containers of a caller through their hostops labels in Docker
+- 20261128-01 Nestor 5c6c04429168 Return reboot_required from upgrade-packages: true if /run/reboot-required exists on the host after the upgrade
+- 20261128-02 Nestor 5c6c04429168 Run apt-get update before apt-get install --only-upgrade in the same transient unit of upgrade-packages
+- 20261128-03 Nestor 5c6c04429168 Add the hostops operation autoremove-packages: apt-get autoremove --purge -y as a transient unit, without arguments, with a grant that only allows it, and with the exit code, the output tail and reboot_required as result
+- 20261128-04 Nestor 5c6c04429168 Refuse a run-container bind mount source whose real path is /run or in /run, after the grant check; refuse the source / if /run is not a separate mount or a Docker or containerd socket is not in /run at the start of hostops
+- 20261128-05 Nestor 5c6c04429168 Run upgrade-packages and autoremove-packages with DPkg::Lock::Timeout=900, NEEDRESTART_MODE=l and NEEDRESTART_SUSPEND=1
+- 20261128-06 Nestor 5c6c04429168 Run docker compose up of update-compose-services always with --detach --no-deps
+- 20261128-07 Opus-5.5 5c6c04429168 Give apt-get update of upgrade-packages the option DPkg::Lock::Timeout too

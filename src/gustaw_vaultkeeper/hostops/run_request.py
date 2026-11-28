@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import os
-import posixpath
 import re
-from collections.abc import Mapping
+import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from gustaw_vaultkeeper.constants import RUN_TIMEOUT_DEFAULT
-from gustaw_vaultkeeper.grants import RunGrant, covers, is_clean_absolute
+from gustaw_vaultkeeper.constants import CONTAINERD_SOCKET, DOCKER_SOCKET, RUN_TIMEOUT_DEFAULT
+from gustaw_vaultkeeper.grants import RunGrant, is_clean_absolute
 from gustaw_vaultkeeper.identity import Identity
 from gustaw_vaultkeeper.protocol import InvalidRequest, Refused, text, text_list, text_map
 
@@ -20,9 +20,8 @@ IMAGE_ID = re.compile(r"(sha256:)?[0-9a-f]{12,64}")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 IMAGE_SOURCE = "image:"
 
-# A mount source that is or contains one of these paths is refused (DESIGN 6.1.3).
-FORBIDDEN = ("/run/docker.sock", "/var/run/docker.sock", "/run/containerd/containerd.sock",
-             "/var/run/containerd/containerd.sock", "/run/gustaw", "/var/run/gustaw")
+RUN = "/run"
+SOCKETS = (DOCKER_SOCKET, CONTAINERD_SOCKET)
 FORBIDDEN_NETWORKS = ("host",)
 
 
@@ -138,13 +137,41 @@ def parse_run_request(request: Mapping[str, object]) -> RunRequest:
                       args, timeout)
 
 
-def forbidden_source(source: str) -> bool:
-    """True if the mount source is, or contains, the Docker socket, the containerd socket or /run/gustaw."""
-    if source.startswith(IMAGE_SOURCE):
-        return False
-    sources = {posixpath.normpath(source), os.path.realpath(source)}
-    paths = set(FORBIDDEN) | {os.path.realpath(p) for p in FORBIDDEN}
-    return any(covers(s, p) for s in sources for p in paths)
+class SourceCheck:
+    """The check of the host mount sources of run-container against /run (DESIGN 6.1.3)."""
+
+    def __init__(self, root_bind_unsafe: bool, realpath: Callable[[str], str] = os.path.realpath) -> None:
+        self.root_bind_unsafe = root_bind_unsafe
+        self._realpath = realpath
+
+    @classmethod
+    def at_start(cls, stat: Callable[[str], os.stat_result] = os.stat, realpath: Callable[[str], str] = os.path.realpath,
+                 sockets: tuple[str, ...] = SOCKETS) -> SourceCheck:
+        """Find out once if a bind of / can show /run or a socket. Then refuse the source /."""
+        unsafe = False
+        if stat("/").st_dev == stat(RUN).st_dev:
+            print("hostops: warning: /run is not a separate mount: the mount source / is refused", file=sys.stderr)
+            unsafe = True
+        for socket_path in sockets:
+            if not _under_run(realpath(socket_path)):
+                print(f"hostops: warning: {socket_path} is not under /run: the mount source / is refused", file=sys.stderr)
+                unsafe = True
+        return cls(unsafe, realpath)
+
+    def check(self, request: RunRequest) -> None:
+        """Refuse a host mount source in /run, and / if root_bind_unsafe. Do it after the grant check."""
+        for mount in request.mounts:
+            if mount.image_id is not None:
+                continue
+            real = self._realpath(mount.source)
+            if _under_run(real):
+                raise Refused(f"the mount source {mount.source} is in /run")
+            if real == "/" and self.root_bind_unsafe:
+                raise Refused("the mount source / is refused: /run is not a separate mount, or a socket is not under /run")
+
+
+def _under_run(path: str) -> bool:
+    return path == RUN or path.startswith(RUN + "/")
 
 
 def check_fixed(request: RunRequest) -> None:
@@ -153,9 +180,6 @@ def check_fixed(request: RunRequest) -> None:
         raise Refused("the network namespace of the host or of another container is never allowed")
     if request.user is not None and (request.user[0] == 0 or request.user[1] == 0):
         raise Refused("a container never runs as root")
-    for mount in request.mounts:
-        if forbidden_source(mount.source):
-            raise Refused("a mount source contains a socket of Docker, of containerd or of the daemons")
 
 
 def _user(request: RunRequest, entry: RunGrant, identity: Identity) -> tuple[int, int] | None:

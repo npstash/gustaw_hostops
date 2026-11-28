@@ -155,6 +155,7 @@ HOSTOPS_SCHEMA: Mapping[str, EntryParser | None] = {
     "update-compose-services": text_entry("project"),
     "run-deploy-script": text_entry("folder", absolute=("folder",)),
     "upgrade-packages": FLAG,
+    "autoremove-packages": FLAG,
 }
 
 VAULTKEEPER_SCHEMA: Mapping[str, EntryParser | None] = {

@@ -27,6 +27,7 @@ OVERRIDE = """\
 watch-containers:
   - {container: db}
 upgrade-packages: {}
+autoremove-packages: {}
 """
 
 
@@ -39,7 +40,7 @@ def test_base_and_override_are_merged(tmp_path: Path) -> None:
     write_grants(folder, "hostops", BASE, OVERRIDE)
     found = loader(FakeDockerEngine()).load(str(folder))
     assert found.of("watch-containers") == [{"container": "app"}, {"container": "db"}]
-    assert found.allows("list-containers") and found.allows("upgrade-packages")
+    assert found.allows("list-containers") and found.allows("upgrade-packages") and found.allows("autoremove-packages")
     assert not found.allows("list-images")
     assert [r.image for r in found.runs] == ["ghcr.io/x/scanner"]
 

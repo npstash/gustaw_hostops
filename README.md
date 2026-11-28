@@ -165,9 +165,15 @@ An error is `{"ok": false, "error": "not-granted | invalid-request | failed"}`.
 - Open at most `CALLER_CONNECTIONS_MAX` (16) connections from one container at the same time. The daemon refuses more.
 - After a stream, the daemon closes the connection.
 - `watch-containers` takes one container in each request: one grant entry gives one container.
-- `upgrade-packages` takes `{"packages": [<name>, ...]}`.
-- `update-compose-services`, `run-deploy-script` and `upgrade-packages` give `{"exit_code", "output"}`.
-  The output is the end of the job output, at most `JOB_OUTPUT_MAX` (1 MiB).
+- `upgrade-packages` takes `{"packages": [<name>, ...]}`. It runs `apt-get update`, then the upgrade, in one job.
+- `autoremove-packages` takes no arguments. It runs `apt-get autoremove --purge -y`.
+- `upgrade-packages` and `autoremove-packages` wait up to `APT_LOCK_TIMEOUT_S` (900 s) for a lock of apt or `dpkg`
+  (`-o DPkg::Lock::Timeout`). They set `NEEDRESTART_MODE=l` and `NEEDRESTART_SUSPEND=1`: `needrestart` restarts no service.
+- `update-compose-services` runs `docker compose up --detach --no-deps`: it does not recreate the other services.
+- `update-compose-services`, `run-deploy-script`, `upgrade-packages` and `autoremove-packages` give
+  `{"exit_code", "output"}`. The output is the end of the job output, at most `JOB_OUTPUT_MAX` (1 MiB).
+- `upgrade-packages` and `autoremove-packages` also give `reboot_required`: true if `/run/reboot-required` exists
+  after the job.
 
 ## Operation
 
@@ -179,6 +185,8 @@ journalctl -u gustaw-vaultkeeper.service -u gustaw-hostops.service | grep AUDIT
 - Each request writes one audit line: `AUDIT {"time", "daemon", "op", "caller", "details", "result"}`.
 - The audit line has no secret, no `env` value and no system name. A `get` line has the entry ID.
 - At the start, `hostops` removes the containers and the image tar files of a former run.
+- At the start, `hostops` logs a warning if `/run` is not a separate mount or a socket is not in `/run`.
+  Then `run-container` refuses the mount source `/`.
 
 ## Development
 

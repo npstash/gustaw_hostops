@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import socket
+import subprocess
 import threading
 from pathlib import Path
 
@@ -18,6 +19,7 @@ from gustaw_vaultkeeper.hostops.container_runner import ContainerRunner
 from gustaw_vaultkeeper.hostops.dispatcher import OperationDispatcher
 from gustaw_vaultkeeper.hostops.host_jobs import HostJobRunner
 from gustaw_vaultkeeper.hostops.image_exporter import ImageExporter
+from gustaw_vaultkeeper.hostops.run_request import SourceCheck
 from gustaw_vaultkeeper.identity import Identity
 from gustaw_vaultkeeper.protocol import Failed, InvalidRequest, JsonObject, Refused
 from gustaw_vaultkeeper.server import Connection
@@ -27,6 +29,7 @@ APP_ID = "a" * 64
 
 class Setup:
     def __init__(self, tmp_path: Path, grants: str) -> None:
+        self.reboot_file = tmp_path / "reboot-required"
         self.folder = tmp_path / "deploy"
         write_grants(self.folder, "hostops", grants)
         self.engine = FakeDockerEngine()
@@ -36,8 +39,8 @@ class Setup:
         state = DockerState(self.engine)
         self.dispatcher = OperationDispatcher(
             GrantsLoader("hostops", HOSTOPS_SCHEMA, state), self.engine, state,
-            ContainerRunner(self.engine, ImageExporter(self.engine, tmp_path / "exports")), HostJobRunner(self.jobs),
-            self.audit.log)
+            ContainerRunner(self.engine, ImageExporter(self.engine, tmp_path / "exports")), HostJobRunner(self.jobs, self.reboot_file),
+            self.audit.log, sources=SourceCheck(False))
         self.caller: Identity = identity(str(self.folder))
 
     def call(self, **request: object) -> list[JsonObject]:
@@ -169,12 +172,78 @@ def test_package_names_are_checked(tmp_path: Path, names: object) -> None:
 
 def test_valid_package_names_are_upgraded(tmp_path: Path) -> None:
     setup = Setup(tmp_path, "upgrade-packages: {}\n")
-    setup.call(op="upgrade-packages", packages=["libssl3t64", "g++", "python3.12"])
+    response = setup.call(op="upgrade-packages", packages=["libssl3t64", "g++", "python3.12"])
+    assert response == [{"ok": True, "result": {"exit_code": 0, "output": "done\n", "reboot_required": False}}]
+    assert len(setup.jobs.commands) == 1                      # update and upgrade in one transient unit
     command = setup.jobs.commands[0]
     end = command.index("--")
     assert "--setenv=DEBIAN_FRONTEND=noninteractive" in command[:end]
-    assert command[end + 1:end + 4] == ["apt-get", "install", "--only-upgrade"]
-    assert command[-3:] == ["libssl3t64", "g++", "python3.12"]
+    assert command[end + 1:end + 3] == ["/bin/sh", "-c"]
+    assert command[end + 3] == 'apt-get -o DPkg::Lock::Timeout=900 update && exec apt-get install --only-upgrade "$@"'
+    assert command[end + 5:] == ["-y", "-o", "DPkg::Lock::Timeout=900", "-o", "Dpkg::Options::=--force-confdef", "-o",
+                                 "Dpkg::Options::=--force-confold", "libssl3t64", "g++", "python3.12"]
+
+
+@pytest.mark.parametrize("op, packages", [("upgrade-packages", ["vim"]), ("autoremove-packages", None)])
+def test_package_jobs_wait_for_the_lock_and_skip_needrestart(tmp_path: Path, op: str,
+                                                             packages: list[str] | None) -> None:
+    setup = Setup(tmp_path, f"{op}: {{}}\n")
+    setup.call(**({"op": op} if packages is None else {"op": op, "packages": packages}))
+    command = setup.jobs.commands[0]
+    end = command.index("--")
+    assert {"--setenv=DEBIAN_FRONTEND=noninteractive", "--setenv=NEEDRESTART_MODE=l",
+            "--setenv=NEEDRESTART_SUSPEND=1"} <= set(command[:end])
+    apt = command[end + 1:]
+    assert apt[apt.index("DPkg::Lock::Timeout=900") - 1] == "-o"
+
+
+def test_upgrade_script_runs_update_before_the_upgrade(tmp_path: Path) -> None:
+    """The script of the job, with a fake apt-get: update first, the upgrade only after a successful update."""
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    log = tmp_path / "calls"
+    apt = tools / "apt-get"
+    apt.write_text(f'#!/bin/sh\necho "$*" >> {log}\n[ "$3" != update ] || exit "${{UPDATE_CODE:-0}}"\n')
+    apt.chmod(0o755)
+    command = host_jobs.upgrade_command(["vim", "g++"])
+    environment = {"PATH": f"{tools}:/usr/bin:/bin"}
+    assert subprocess.run(command, env=environment, check=False).returncode == 0
+    assert log.read_text().splitlines() == ["-o DPkg::Lock::Timeout=900 update",
+                                            "install --only-upgrade -y -o DPkg::Lock::Timeout=900 "
+                                            "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold vim g++"]
+    log.unlink()
+    assert subprocess.run(command, env={**environment, "UPDATE_CODE": "100"}, check=False).returncode == 100
+    assert log.read_text().splitlines() == ["-o DPkg::Lock::Timeout=900 update"]
+
+
+@pytest.mark.parametrize("op, packages", [("upgrade-packages", ["vim"]), ("autoremove-packages", None)])
+def test_package_jobs_report_the_reboot_marker(tmp_path: Path, op: str, packages: list[str] | None) -> None:
+    setup = Setup(tmp_path, f"{op}: {{}}\n")
+    request: dict[str, object] = {"op": op} if packages is None else {"op": op, "packages": packages}
+    assert setup.call(**request)[0]["result"] == {"exit_code": 0, "output": "done\n", "reboot_required": False}
+    setup.reboot_file.write_text("*** System restart required ***\n")
+    assert setup.call(**request)[0]["result"] == {"exit_code": 0, "output": "done\n", "reboot_required": True}
+    audit = json.loads(setup.audit.lines[-1].removeprefix("AUDIT "))
+    assert audit["details"]["reboot_required"] is True and audit["result"] == "allowed"
+
+
+def test_autoremove_packages(tmp_path: Path) -> None:
+    setup = Setup(tmp_path, "autoremove-packages: {}\n")
+    setup.jobs.exit_code = 100
+    response = setup.call(op="autoremove-packages")
+    assert response == [{"ok": True, "result": {"exit_code": 100, "output": "done\n", "reboot_required": False}}]
+    command = setup.jobs.commands[0]
+    end = command.index("--")
+    assert command[0] == "systemd-run" and any(a.startswith("--unit=gustaw-hostops-autoremove-packages-")
+                                               for a in command[:end])
+    assert "--setenv=DEBIAN_FRONTEND=noninteractive" in command[:end]
+    assert command[end + 1:] == ["apt-get", "autoremove", "--purge", "-y", "-o", "DPkg::Lock::Timeout=900",
+                                 "-o", "Dpkg::Options::=--force-confdef", "-o", "Dpkg::Options::=--force-confold"]
+    with pytest.raises(InvalidRequest):                       # the operation has no arguments
+        setup.call(op="autoremove-packages", packages=["vim"])
+    with pytest.raises(Refused):
+        Setup(tmp_path / "b", "upgrade-packages: {}\n").call(op="autoremove-packages")
+    assert len(setup.jobs.commands) == 1
 
 
 def test_update_compose_services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -190,12 +259,19 @@ def test_update_compose_services(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     pull, up = setup.jobs.commands
     assert pull[pull.index("--") + 1:] == ["docker", "compose", "--project-name", "web", "--project-directory",
                                            str(project), "--file", str(project / "compose.yaml"), "pull", "web"]
-    assert up[-3:] == ["up", "--detach", "web"]
+    assert up[-4:] == ["up", "--detach", "--no-deps", "web"]
     with pytest.raises(InvalidRequest):
         setup.call(op="update-compose-services", project="web", services=["--force"])
     setup.engine.add_container("e" * 64, "x", {}, mounts=[{"Type": "bind", "Source": str(project), "RW": True}])
     with pytest.raises(Refused, match="writable mount"):        # a container can change the compose files
         setup.call(op="update-compose-services", project="web")
+
+
+@pytest.mark.parametrize("services", [[], ["web"], ["web", "db"]])
+def test_compose_up_never_starts_dependencies(services: list[str]) -> None:
+    pull, up = host_jobs.compose_commands("p", "/srv/p", ["/srv/p/compose.yaml"], services)
+    assert pull[-1 - len(services):] == ["pull", *services]
+    assert up[-3 - len(services):] == ["up", "--detach", "--no-deps", *services]
 
 
 def test_compose_labels_of_a_run_container_are_ignored(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -148,7 +148,7 @@ flowchart TD
   - The file is in the state folder of the unit, `/var/lib/gustaw-hostops/exports/`, because the Docker Engine must see it. A private `/tmp` of the unit is not visible to the Docker Engine.
   - It exports each image once for each request, by its full image ID. Two mount sources with different prefixes of one ID get the same file.
   - At the start of `hostops`, it deletes each tar file of a former run.
-- **Host job runner:** runs the slow operations in transient systemd units: `update-compose-services`, `run-deploy-script` and `upgrade-packages`.
+- **Host job runner:** runs the slow operations in transient systemd units: `update-compose-services`, `run-deploy-script`, `upgrade-packages` and `autoremove-packages`.
   - It starts each job with `systemd-run --wait --pipe --collect` and stdin from `/dev/null`. The unit stops after `JOB_TIMEOUT_S` (3600 s).
   - It keeps the last `JOB_OUTPUT_MAX` (1 MiB) of stdout and stderr together. See section 8.2 for the response.
 - **Event watcher:** sends the Docker events of the granted containers to a caller of `watch-containers`. It removes the command line from each `exec` event. See section 6.1.3.
@@ -190,9 +190,10 @@ These rules apply to each operation of both daemons:
 | hostops | `control-container` | Start, stop or restart a container. Power argument: the container. Free argument: the action. The grant entry gives the container names. The name must be the exact container name, not an ID prefix. |
 | hostops | `run-container` | Create and start a container, send its stdout and stderr, then its exit code. See flow 7.4. Power arguments: `image`, `user`, `network`, `mounts` (source and mode), `timeout_s`. Free arguments: `args`, `env`, `tmpfs` and the mount targets. |
 | hostops | `read-container-file` | Return the content of one file in a container, up to `READ_FILE_SIZE_MAX` (1 MiB). Power arguments: the container and the path. The grant entry gives (container, path) pairs. The path must be absolute and normalized. Refuse a path that is not a regular file, e.g. a link. |
-| hostops | `update-compose-services` | Pull the images of the services of a compose project and recreate the services from the compose files of the project. Power argument: the project. Free argument: the services. The grant entry gives a project, or `*` for all projects. Run two transient units: `docker compose pull`, then `docker compose up --detach` if the pull succeeds. See "Compose projects" below. |
+| hostops | `update-compose-services` | Pull the images of the services of a compose project and recreate the services from the compose files of the project. Power argument: the project. Free argument: the services. The grant entry gives a project, or `*` for all projects. Run two transient units: `docker compose pull`, then `docker compose up --detach --no-deps` if the pull succeeds. The option `--no-deps` keeps the other services of the project as they are. See "Compose projects" below. |
 | hostops | `run-deploy-script` | Run `<folder>/deploy.sh` of a deploy folder. Power argument: the folder. The grant entry gives the folders. Start the script as root in a transient unit. The script runs itself again as the owner of the folder (the `deploy.sh` template of the docker-deployment rule). See "Deploy scripts" below for the refusals. |
-| hostops | `upgrade-packages` | Run `apt-get install --only-upgrade -y` for the requested packages, with `DEBIAN_FRONTEND=noninteractive` and the `dpkg` options `--force-confdef` and `--force-confold`. Do not run `apt-get update`: the package lists of the host are used. Free argument: the package names. Refuse a name that is not a valid Debian package name. The grant entry allows the operation. Run as a transient unit. |
+| hostops | `upgrade-packages` | Run `apt-get update`, then `apt-get install --only-upgrade -y` for the requested packages, in one transient unit. Run the install only if the update succeeds. Use the apt options of "Package jobs" below. Free argument: the package names. Refuse a name that is not a valid Debian package name. The grant entry allows the operation. Give the exit code, the output and `reboot_required`. |
+| hostops | `autoremove-packages` | Run `apt-get autoremove --purge -y` in a transient unit. It removes each package that apt marks as removable, e.g. old kernels. Use the apt options of "Package jobs" below. The operation has no arguments. The grant entry allows the operation. Give the exit code, the output and `reboot_required`. |
 
 The fixed constraints of `run-container` apply to each container that `hostops` creates. No grant can change them:
 
@@ -212,7 +213,11 @@ The fixed constraints of `run-container` apply to each container that `hostops` 
 - Copy no proxy configuration of the Docker client of root into the container.
 - Stop the container after `timeout_s`. The default is `RUN_TIMEOUT_DEFAULT` (900 s). Stop it also when the caller closes the connection.
 - Remove the container and its anonymous volumes after the run.
-- Refuse a mount source that is, or contains, the Docker socket, the containerd socket or `/run/gustaw`.
+- Refuse a host mount source in `/run`. Do this check after the grant check. Use the real path of the source: follow each link, e.g. `/var/run` becomes `/run`. Refuse the real path `/run` and each real path that starts with `/run/`.
+- Refuse the host mount source `/` if `root_bind_unsafe` is true. `hostops` sets `root_bind_unsafe` once at its start, and logs a warning:
+  - if `/` and `/run` have the same device ID, i.e. `/run` is not a separate mount;
+  - if the real path of the Docker socket or of the containerd socket is not in `/run`.
+  A non-recursive bind of `/` does not show the separate mounts below it. Thus it does not show the sockets and `/run/gustaw` in the tmpfs `/run`.
 - Refuse a host mount source if a container can write it, or a parent of it, through a mount. Use the mount check of flow 7.2. Such a container can put a link in place of the source after the check, before Docker resolves the source. Do the check, the creation and the start under one lock of `hostops`.
 
 A container that `hostops` creates has the label `gustaw.hostops.caller`. Thus it cannot call `hostops` or `vaultkeeper` (flow 7.1).
@@ -225,6 +230,19 @@ Docker writes the command line of `docker exec` into the action of each `exec` e
 
 - Keep only the part of the action before the `:`, e.g. `exec_start`. Do the same for the old field `status`.
 - Keep only the attributes `name`, `image`, `execID` and `exitCode`. Remove each attribute value that contains the command line.
+
+##### Package jobs
+
+`upgrade-packages` and `autoremove-packages` run apt with these options:
+
+- the environment `DEBIAN_FRONTEND=noninteractive`;
+- the environment `NEEDRESTART_MODE=l` and `NEEDRESTART_SUSPEND=1`: `needrestart` only lists the services to restart, and does not run during the job;
+- the apt option `-o DPkg::Lock::Timeout=<APT_LOCK_TIMEOUT_S>`: wait `APT_LOCK_TIMEOUT_S` (900 s) for a lock of apt or `dpkg`, e.g. of `unattended-upgrades`. `apt-get update` gets this option too;
+- the `dpkg` options `--force-confdef` and `--force-confold`: keep a changed configuration file of the host.
+
+The package names of `upgrade-packages` are arguments of the command, not shell text.
+
+After the unit stops, `reboot_required` is `true` if the file `/run/reboot-required` exists on the host. apt writes this file when an installed package needs a reboot. The operation never reboots the host.
 
 ##### Compose projects
 
@@ -385,7 +403,7 @@ sequenceDiagram
     H->>E: remove container, delete tar files
 ```
 
-Before the match, apply the fixed constraints of section 6.1.3 that the request shows: the network, the user and the forbidden mount sources.
+Before the match, apply the fixed constraints of section 6.1.3 that the request shows: the network and the user. After the match, check the host mount sources against `/run` (section 6.1.3).
 
 The grant entry matches the request when all these are true:
 
@@ -493,6 +511,7 @@ update-compose-services:
 run-deploy-script:
   - {folder: <deploy folder>}
 upgrade-packages: {}
+autoremove-packages: {}
 ```
 
 `vaultkeeper-grants.yaml`: the system names are only in the override file.
@@ -532,6 +551,7 @@ The other `hostops` requests have the field `op` and the arguments of section 6.
 {"op": "update-compose-services", "project": "<project>", "services": ["<service>"]}
 {"op": "run-deploy-script", "folder": "<deploy folder>"}
 {"op": "upgrade-packages", "packages": ["<package>"]}
+{"op": "autoremove-packages"}
 ```
 
 A request with another field gets `invalid-request`.
@@ -552,10 +572,16 @@ A stream operation (`run-container`, `watch-containers`) sends one frame for eac
 
 `watch-containers` has no last line: it ends when the caller closes the connection, or with `failed` if the Docker events stop. The connection closes after a stream.
 
-A host job (`update-compose-services`, `run-deploy-script`, `upgrade-packages`) gives the exit code and the end of the output of its last unit:
+A host job (`update-compose-services`, `run-deploy-script`, `upgrade-packages`, `autoremove-packages`) gives the exit code and the end of the output of its last unit:
 
 ```json
 {"ok": true, "result": {"exit_code": 0, "output": "<the last JOB_OUTPUT_MAX bytes of stdout and stderr>"}}
+```
+
+`upgrade-packages` and `autoremove-packages` also give `reboot_required` (see "Package jobs" in section 6.1.3):
+
+```json
+{"ok": true, "result": {"exit_code": 0, "output": "<...>", "reboot_required": false}}
 ```
 
 `read-container-file` gives `{"ok": true, "result": {"data": "<base64>"}}`.
@@ -685,6 +711,8 @@ The project has no ADRs. The decisions are in [ADL.md](ADL.md).
   - `vaultkeeper` with `ProtectHome=tmpfs` reads the grants files through the bind of `<deployer home>/containers`.
   - The memory of `vaultkeeper` stays below `VAULTKEEPER_MEMORY_MAX` (1 GiB) with `CONNECTIONS_MAX` (64) connections.
   - The output of `run-container` reaches the caller with the log driver `none`.
+  - `hostops` logs no warning about `root_bind_unsafe` at its start: `/run` is a separate mount in its unit, and the sockets are in `/run`.
+  - `apt-get update` waits for the lock of the package lists with `DPkg::Lock::Timeout`.
 - Known limits:
   - The checks of the owner and the write bits do not read POSIX ACLs. An ACL can give write access to another user. Do not set ACLs on the deploy folders, the grants files, the compose files, the env files and `deploy.sh`.
 
@@ -709,3 +737,4 @@ The project has no ADRs. The decisions are in [ADL.md](ADL.md).
 | `JOB_OUTPUT_MAX` | 1048576 | bytes | n/a (constant) | End of the job output in the response of a host job |
 | `STOP_TIMEOUT_S` | 10 | s | n/a (constant) | Wait of a stop or restart of `control-container` before Docker kills the container |
 | `EVENTS_RETRY_S` | 5 | s | n/a (constant) | Wait before the daemon opens the Docker events stream again |
+| `APT_LOCK_TIMEOUT_S` | 900 | s | n/a (constant) | Wait of apt for a lock of apt or `dpkg` in `upgrade-packages` and `autoremove-packages` (`DPkg::Lock::Timeout`) |

@@ -15,7 +15,7 @@ The project has two host daemons:
 - Functional requirements: the service variant has no SRS. Section 6 gives the required behaviour.
 - Quality attributes: [QAS.md](QAS.md).
 - Constraints:
-  - Serve only the gustaw services: `agent_broker`, `claude_server` and `security_scanner`.
+  - Serve only the gustaw services: `gustaw_agent_broker`, `gustaw_claude_server` and `gustaw_security_scanner`.
   - Protect against a compromised service container. The deployer is trusted and has root-equivalent access.
   - Put no secret into a container: no token, no key and no vault file.
   - Keep `hostops` independent of its clients. It knows no service name, no job and no tool of a client.
@@ -31,7 +31,7 @@ Near but outside are the vault clones of the deployer, `credstore`, the `secrets
 
 ```mermaid
 flowchart TD
-    C[Service container<br/><i>agent_broker, claude_server, security_scanner</i>] -->|gets credentials, JSON lines, Unix socket| S[gustaw_vaultkeeper<br/><i>this system</i>]
+    C[Service container<br/><i>gustaw_agent_broker, gustaw_claude_server, gustaw_security_scanner</i>] -->|gets credentials, JSON lines, Unix socket| S[gustaw_vaultkeeper<br/><i>this system</i>]
     C -->|requests host operations, JSON lines, Unix socket| S
     D[Deployer<br/><i>person or agent</i>] -->|deploys, writes grants files, approves enrolment| S
     S -->|inspects and runs containers, Engine API| E[Docker Engine<br/><i>external system</i>]
@@ -696,10 +696,10 @@ The project has no ADRs. The decisions are in [ADL.md](ADL.md).
   - The reference `secrets_proxy.py` and its copies: the `vaultkeeper` provider, with the configuration key `credentials.vaultkeeper` for the socket path.
   - The docker-deployment rule: the service user variant, the secrets section, and the copy of the grants files in `prepare.sh`.
   - The `deploy.sh` template: accept root and run again with `runuser` as the owner of the deploy folder (from `stat`). Stop if a user other than root and the owner runs it.
-  - `security_scanner`: replace the privileged executor with `hostops` operations.
-  - `security_scanner`: move the Trivy cache to a folder that the scanner container does not mount, e.g. `${HOST_CACHE_HOME}/gustaw/security_scanner-trivy`. `run-container` refuses a source that a container can write (section 6.1.3).
+  - `gustaw_security_scanner`: replace the privileged executor with `hostops` operations.
+  - `gustaw_security_scanner`: move the Trivy cache to a folder that the scanner container does not mount, e.g. `${HOST_CACHE_HOME}/gustaw_security_scanner-trivy`. `run-container` refuses a source that a container can write (section 6.1.3).
   - Each client: set `security_opt: [no-new-privileges:true]` (flow 7.6).
-  - `agent_broker`: replace the Docker socket with `hostops` operations.
+  - `gustaw_agent_broker`: replace the Docker socket with `hostops` operations.
   - The deployment project: `config/vaultkeeper.yaml` for the target host.
   - Install the TPM2 library on the target host (`libtss2-rc`). `systemd-analyze has-tpm2` gives `partial` without it.
 - Verified on the target host:

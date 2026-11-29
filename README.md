@@ -1,6 +1,6 @@
 # gustaw_vaultkeeper
 
-Two host daemons for the gustaw services `agent_broker`, `claude_server` and `security_scanner`:
+Two host daemons for the gustaw services `gustaw_agent_broker`, `gustaw_claude_server` and `gustaw_security_scanner`:
 
 - `vaultkeeper` gives each service container the vault credentials of its grants.
 - `hostops` does host and Docker operations for service containers without a Docker socket.

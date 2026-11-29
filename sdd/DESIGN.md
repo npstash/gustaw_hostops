@@ -440,14 +440,18 @@ The first matching entry gives the user. Then the container runner pulls a missi
 6. `install.sh` copies the configuration to `/etc/gustaw_vaultkeeper/vaultkeeper.yaml`. It checks the copy again before it replaces the old file.
    It writes a unit drop-in for the vaults of the configuration and for the deploy root. See section 9.2.
 7. `install.sh` installs the systemd units and the folder `/run/gustaw`.
-8. For each configured vault that has no key of `vaultkeeper`:
-   1. Make a random key passphrase. Encrypt it with `systemd-creds encrypt --with-key=host+tpm2` and an explicit empty PCR list (`--tpm2-pcrs=`) into `/etc/credstore.encrypted/<credential>.cred`.
-   2. Make a new clone key, encrypted with the passphrase. Write it into the vault clone, mode `0644`, owned by the owner of the vault clone.
-      A root process without capabilities cannot read a file of mode `0600` of the deployer.
-      Its provider line names the credential: `credstore-provider: systemd-creds <credential>`.
-   3. Request the enrolment of the recipient of `vaultkeeper`. `install.sh` always makes a request: it never approves. Do not commit or push in the vault clone. Give the deployer the next steps and the fingerprint.
+8. For each configured vault that has no key of `vaultkeeper`, run the enrol command of the vault tool in-process:
+   `enrol <recipient> --provider systemd-creds --vault-home <vault home>`. Do not reimplement the enrolment.
+   1. The command uses the systemd credential `credstore.<recipient>` in `/etc/credstore.encrypted/credstore.<recipient>.cred`.
+      If the file exists, the command decrypts it and uses its key passphrase. Else it makes a random key passphrase and encrypts it
+      with `systemd-creds encrypt --with-key=host+tpm2` and an explicit empty PCR list (`--tpm2-pcrs=`). It never replaces the file.
+   2. The command writes a new clone key, encrypted with the key passphrase. Its provider line is `credstore-provider: systemd-creds`.
+   3. The command writes the enrolment request `recipients/<recipient>.pub` and `.inf`.
+   4. `install.sh` sets mode `0644` on the key file. A root process without capabilities cannot read a file of mode `0600` of the deployer.
+      It gives the new files of root in the vault clone to the owner of the vault clone.
+   5. Do not commit or push in the vault clone. Give the deployer the next steps and the fingerprint.
 
-   The names come from the host and the vault: the recipient is `vaultkeeper-<short host name>`, the credential is `gustaw-vaultkeeper-<vault name>`.
+   The recipient comes from the host: `vaultkeeper-<short host name>`, the same in each vault. Thus one systemd credential serves each vault.
 9. The deployer approves each enrolment from another clone, with the `credentials` skill.
 10. `install.sh` enables and restarts the socket units and the service units.
 
@@ -599,7 +603,7 @@ A host job (`update-compose-services`, `run-deploy-script`, `upgrade-packages`, 
 | `/run/gustaw-vaultkeeper/vaults/<vault name>` | in the `vaultkeeper` unit only | The read-only bind mount of each vault clone. |
 | `/var/lib/gustaw-hostops/exports/` | root, `0700` | The image tar files of `run-container`. |
 | `/etc/sudoers.d/gustaw` | root, `0440` | The deployer can run commands as `gustaw`. |
-| `/etc/credstore.encrypted/<credential>.cred` | root, `0600` | One key passphrase for each vault, encrypted with `host+tpm2`. |
+| `/etc/credstore.encrypted/credstore.<recipient>.cred` | root, `0600` | The key passphrase of the recipient of `vaultkeeper`, encrypted with `host+tpm2`. It opens the clone key of `vaultkeeper` in each vault. |
 | `<vault home>/clone.<recipient>.key` | deployer, `0644` | The clone key of `vaultkeeper`, encrypted with the passphrase. Gitignored in the vault. |
 | `<deploy folder>/<daemon>-grants*.yaml` | deployer | The grants of a client. `vaultkeeper` reads them through the mode bits for others: give the deploy root and each deploy folder `o+x`, and each grants file `o+r`. |
 
@@ -640,7 +644,7 @@ Deployment and configuration: [README.md](../README.md).
 
 | Unit | User | Main settings |
 | --- | --- | --- |
-| `gustaw-vaultkeeper.service` | root | `CapabilityBoundingSet=` (empty), `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, `PrivateTmp=yes`, `SystemCallFilter=@system-service`, `IPAddressDeny=any`, `LimitCORE=0`, `LimitMEMLOCK=infinity`, `MemoryMax=` of `VAULTKEEPER_MEMORY_MAX` (1 GiB). The drop-in of `install.sh` adds `BindReadOnlyPaths=` of each vault clone to a path outside `/home`. It adds `LoadCredentialEncrypted=` of each key passphrase. It adds `BindReadOnlyPaths=` of `<deployer home>/containers` at the same path. |
+| `gustaw-vaultkeeper.service` | root | `CapabilityBoundingSet=` (empty), `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, `PrivateTmp=yes`, `SystemCallFilter=@system-service`, `IPAddressDeny=any`, `LimitCORE=0`, `LimitMEMLOCK=infinity`, `MemoryMax=` of `VAULTKEEPER_MEMORY_MAX` (1 GiB). The drop-in of `install.sh` adds `BindReadOnlyPaths=` of each vault clone to a path outside `/home`. It adds one `LoadCredentialEncrypted=credstore.<recipient>:/etc/credstore.encrypted/credstore.<recipient>.cred`. It adds `BindReadOnlyPaths=` of `<deployer home>/containers` at the same path. |
 | `gustaw-hostops.service` | root | `CapabilityBoundingSet=CAP_DAC_READ_SEARCH`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=read-only`, `StateDirectory=gustaw-hostops` with mode `0700`, `PrivateTmp=yes`, `SystemCallFilter=@system-service`, `IPAddressDeny=any`, `LimitCORE=0`. The slow operations run in transient units without this hardening. |
 | `gustaw-vaultkeeper.socket`, `gustaw-hostops.socket` | — | Make the socket of each daemon: `SocketMode=0660`, `SocketGroup=gustaw`. The socket stays when its daemon restarts. |
 
@@ -686,6 +690,8 @@ The containers mount `/run/gustaw` read-only. A read-only mount does not prevent
 The project has no ADRs. The decisions are in [ADL.md](ADL.md).
 
 ## 11. Open issues
+
+- The enrol command of the vault tool approves at once if a clone key in the vault home or a typed passphrase opens the vault. Step 8 of flow 7.5 then gives an approved enrolment, not a request. Not decided: keep this, or make the step give only a request.
 
 - Changes outside this project:
   - `credstore`:

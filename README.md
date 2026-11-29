@@ -66,7 +66,7 @@ sudo ./install.sh --config <deployment project>/config/vaultkeeper.yaml
    - It writes `/etc/sudoers.d/gustaw`: the deployer runs commands as `gustaw` without a password.
 5. It copies the configuration to `/etc/gustaw_vaultkeeper/vaultkeeper.yaml`. It writes the drop-in `/etc/systemd/system/gustaw-vaultkeeper.service.d/vaults.conf`:
    - `BindReadOnlyPaths=` of each vault clone to `/run/gustaw-vaultkeeper/vaults/<vault name>`;
-   - `LoadCredentialEncrypted=` of each key passphrase;
+   - one `LoadCredentialEncrypted=credstore.<recipient>:/etc/credstore.encrypted/credstore.<recipient>.cred`: the key passphrase of `vaultkeeper` for each vault;
    - `BindReadOnlyPaths=` of the deploy root `<deployer home>/containers`, at the same path.
 6. It installs the units and makes `/run/gustaw`.
 7. It enrols `vaultkeeper` in each vault that has no key of it. See "Enrolment".
@@ -76,15 +76,21 @@ Run `install.sh` again for an update of the code, of the configuration or of the
 
 ## Enrolment
 
-`vaultkeeper` has its own clone key in each vault. Its recipient name is `vaultkeeper-<short host name>`.
+`vaultkeeper` has its own clone key in each vault. Its recipient name is `vaultkeeper-<short host name>` in each vault.
+One systemd credential `credstore.vaultkeeper-<host>` holds the key passphrase for each vault.
 
-`install.sh` does these steps for each vault without a key of `vaultkeeper`:
+For each vault without a key of `vaultkeeper`, `install.sh` runs the enrol command of the vault tool:
+`enrol vaultkeeper-<host> --provider systemd-creds`. The command does these steps:
 
-1. It makes a random key passphrase. `systemd-creds encrypt --with-key=host+tpm2` writes it to
-   `/etc/credstore.encrypted/gustaw-vaultkeeper-<vault name>.cred`. The TPM of this host is necessary to read it.
+1. It uses the key passphrase in `/etc/credstore.encrypted/credstore.vaultkeeper-<host>.cred`. If the file
+   does not exist, it makes a random key passphrase, and `systemd-creds encrypt --with-key=host+tpm2` writes
+   it to the file. The TPM of this host is necessary to read it. The command never replaces the file.
 2. It makes the clone key `clone.vaultkeeper-<host>.key` in the vault clone, encrypted with the key passphrase.
-   The key file has mode `0644` and belongs to the owner of the vault clone.
-3. It writes the enrolment request `recipients/vaultkeeper-<host>.pub` and `.inf`. It does not commit and does not push.
+3. It writes the enrolment request `recipients/vaultkeeper-<host>.pub` and `.inf`. If a clone key in the vault
+   home or the passphrase that you type opens the vault, it approves the enrolment at once.
+
+Then `install.sh` sets mode `0644` on the key file. It gives the new files to the owner of the vault clone.
+It does not commit and does not push.
 
 Then do these steps as the deployer:
 
@@ -94,8 +100,8 @@ Then do these steps as the deployer:
 3. Commit and push the approval. Then pull the vault clone on the host.
 4. `vaultkeeper` opens the vault at the next request. A restart is not necessary.
 
-Do not back up the `.cred` files. They are useless without the TPM of this host. To recover, delete the key
-file and the `.cred` file, then run `install.sh` again. Enrol again.
+Do not back up the `.cred` file. It is useless without the TPM of this host. To recover, delete the key
+file of `vaultkeeper` in each vault and the `.cred` file, then run `install.sh` again. Enrol again in each vault.
 
 ## SSH key for gustaw
 

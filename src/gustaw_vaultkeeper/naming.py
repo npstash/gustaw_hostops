@@ -1,4 +1,4 @@
-"""Names that install.sh and vaultkeeper both derive: the recipient, the credential and the mount path of a vault."""
+"""Names that install.sh and vaultkeeper both derive: the recipient and the mount path of a vault."""
 from __future__ import annotations
 
 import re
@@ -20,11 +20,6 @@ def recipient_name(hostname: str | None = None) -> str:
     """The recipient of vaultkeeper in each vault: vaultkeeper-<short host name>."""
     host = re.sub(r"[^A-Za-z0-9._-]", "-", (hostname or socket.gethostname()).split(".")[0]) or "host"
     return check_name(f"vaultkeeper-{host}"[:64], "recipient")
-
-
-def credential_name(vault: str) -> str:
-    """The systemd credential of the key passphrase of vaultkeeper in the vault `vault`."""
-    return check_name(f"gustaw-vaultkeeper-{check_name(vault, 'vault')}"[:64], "credential")
 
 
 def vault_mount(vault: str, root: Path = VAULT_MOUNT_ROOT) -> Path:

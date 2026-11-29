@@ -54,3 +54,6 @@ The log of the decisions that change the design. Write one line for each decisio
 - 20261128-05 Nestor 5c6c04429168 Run upgrade-packages and autoremove-packages with DPkg::Lock::Timeout=900, NEEDRESTART_MODE=l and NEEDRESTART_SUSPEND=1
 - 20261128-06 Nestor 5c6c04429168 Run docker compose up of update-compose-services always with --detach --no-deps
 - 20261128-07 Opus-5.5 5c6c04429168 Give apt-get update of upgrade-packages the option DPkg::Lock::Timeout too
+- 20261129-01 Nestor a28e814c49ce The recipient of vaultkeeper is vaultkeeper-<short host name> in each vault, and one systemd credential credstore.<recipient> holds its key passphrase for each vault
+- 20261129-02 Nestor a28e814c49ce install.sh enrols vaultkeeper with the enrol command of the vault tool, run in-process with --provider systemd-creds, then sets mode 0644 on the key file and gives the new files to the owner of the vault clone
+- 20261129-03 Nestor a28e814c49ce The drop-in has exactly one LoadCredentialEncrypted=credstore.<recipient>:/etc/credstore.encrypted/credstore.<recipient>.cred

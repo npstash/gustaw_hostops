@@ -123,7 +123,8 @@ install -m 0644 -o root -g root "$HERE/systemd/gustaw-vaultkeeper.tmpfiles.conf"
 systemd-tmpfiles --create "$TMPFILES"
 systemctl daemon-reload
 
-# 7. A key of vaultkeeper in each vault that has none: a request for the enrolment. No commit, no push.
+# 7. A key of vaultkeeper in each vault that has none, through the enrol command of the vault tool. It writes
+#    /etc/credstore.encrypted/credstore.<recipient>.cred before the start of the units. No commit, no push.
 step "Enrol vaultkeeper in the vaults"
 "${HELPER[@]}" enrol --config "$ETC/vaultkeeper.yaml"
 

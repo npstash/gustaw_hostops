@@ -691,34 +691,23 @@ The project has no ADRs. The decisions are in [ADL.md](ADL.md).
 
 ## 11. Open issues
 
-- The enrol command of the vault tool approves at once if a clone key in the vault home or a typed passphrase opens the vault. Step 8 of flow 7.5 then gives an approved enrolment, not a request. Not decided: keep this, or make the step give only a request.
+The open work is in the [GitHub issues](https://github.com/npstash/gustaw_vaultkeeper/issues) of the repository.
+
+- The enrol command of the vault tool approves at once if a clone key in the vault home or a typed passphrase opens the vault. Step 8 of flow 7.5 then gives an approved enrolment, not a request. Not decided: keep this, or make the step give only a request ([#1](https://github.com/npstash/gustaw_vaultkeeper/issues/1)).
 
 - Changes outside this project:
-  - `credstore`:
-    - the `systemd-creds` provider, the selection of the recipient, and an optional "no access log";
-    - the method `open` of `Store`: open the vault now, not at the first read;
-    - the method `entry_id` of `Store`: the entry ID of a system;
-    - the function `automatic_providers`: the providers that `enrol` can select without a provider argument. `systemd-creds` is never automatic.
-  - The reference `secrets_proxy.py` and its copies: the `vaultkeeper` provider, with the configuration key `credentials.vaultkeeper` for the socket path.
-  - The docker-deployment rule: the service user variant, the secrets section, and the copy of the grants files in `prepare.sh`.
-  - The `deploy.sh` template: accept root and run again with `runuser` as the owner of the deploy folder (from `stat`). Stop if a user other than root and the owner runs it.
-  - `gustaw_security_scanner`: replace the privileged executor with `hostops` operations.
-  - `gustaw_security_scanner`: move the Trivy cache to a folder that the scanner container does not mount, e.g. `${HOST_CACHE_HOME}/gustaw_security_scanner-trivy`. `run-container` refuses a source that a container can write (section 6.1.3).
-  - Each client: set `security_opt: [no-new-privileges:true]` (flow 7.6).
-  - `gustaw_agent_broker`: replace the Docker socket with `hostops` operations.
-  - The deployment project: `config/vaultkeeper.yaml` for the target host.
-  - Install the TPM2 library on the target host (`libtss2-rc`). `systemd-analyze has-tpm2` gives `partial` without it.
+  - Install the TPM2 library on the target host (`libtss2-rc`). `systemd-analyze has-tpm2` gives `partial` without it ([#11](https://github.com/npstash/gustaw_vaultkeeper/issues/11)).
 - Verified on the target host:
   - A connection to a socket through a read-only bind mount works, from a systemd unit and from a container.
   - A unit with root, an empty capability set, `ProtectHome=yes`, `ProtectSystem=strict`, `SystemCallFilter=@system-service` and `IPAddressDeny=any` reads a `BindReadOnlyPaths=` of a vault clone under `/home`. It reads files of mode `0664`, but not of mode `0600`. It cannot see `/home`. It can use the Docker API.
   - `docker update` cannot change the labels of a container.
 - Verify after the installation:
-  - A host scan as `gustaw` finds almost the same packages as a scan as root (STP M-04).
-  - `vaultkeeper` with `ProtectHome=tmpfs` reads the grants files through the bind of `<deployer home>/containers`.
-  - The memory of `vaultkeeper` stays below `VAULTKEEPER_MEMORY_MAX` (1 GiB) with `CONNECTIONS_MAX` (64) connections.
-  - The output of `run-container` reaches the caller with the log driver `none`.
-  - `hostops` logs no warning about `root_bind_unsafe` at its start: `/run` is a separate mount in its unit, and the sockets are in `/run`.
-  - `apt-get update` waits for the lock of the package lists with `DPkg::Lock::Timeout`.
+  - A host scan as `gustaw` finds almost the same packages as a scan as root (STP M-04, [#12](https://github.com/npstash/gustaw_vaultkeeper/issues/12)).
+  - `vaultkeeper` with `ProtectHome=tmpfs` reads the grants files through the bind of `<deployer home>/containers` ([#13](https://github.com/npstash/gustaw_vaultkeeper/issues/13)).
+  - The memory of `vaultkeeper` stays below `VAULTKEEPER_MEMORY_MAX` (1 GiB) with `CONNECTIONS_MAX` (64) connections ([#14](https://github.com/npstash/gustaw_vaultkeeper/issues/14)).
+  - The output of `run-container` reaches the caller with the log driver `none` ([#15](https://github.com/npstash/gustaw_vaultkeeper/issues/15)).
+  - `hostops` logs no warning about `root_bind_unsafe` at its start: `/run` is a separate mount in its unit, and the sockets are in `/run` ([#16](https://github.com/npstash/gustaw_vaultkeeper/issues/16)).
+  - `apt-get update` waits for the lock of the package lists with `DPkg::Lock::Timeout` ([#17](https://github.com/npstash/gustaw_vaultkeeper/issues/17)).
 - Known limits:
   - The checks of the owner and the write bits do not read POSIX ACLs. An ACL can give write access to another user. Do not set ACLs on the deploy folders, the grants files, the compose files, the env files and `deploy.sh`.
 

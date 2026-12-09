@@ -1,0 +1,176 @@
+{
+  "openrpc": "1.3.2",
+  "info": {
+    "title": "Host operation protocol",
+    "version": "1.0.0",
+    "description": "JSON-RPC 2.0 between a service container and the host operation daemon. Transport: a Unix stream socket. Framing: each request, response and notification is one JSON object in UTF-8 on one line, ended by LF. The daemon identifies the caller from the peer credentials of the socket and checks the grants of the caller. A request needs one grant entry that covers all its power arguments. A stream method sends the notification stream.data for each part of its output, then the response with the id of the request. After a stream method, the daemon closes the connection. Other methods: a client can send more requests on one connection, one after the other. No batch requests."
+  },
+  "methods": [
+    {
+      "name": "containers.list",
+      "summary": "Give the containers of the host, without Env.",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {"name": "containers", "schema": {"type": "array", "items": {"$ref": "#/components/schemas/DockerObject"}}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}]
+    },
+    {
+      "name": "images.list",
+      "summary": "Give the images of the host, without Env.",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {"name": "images", "schema": {"type": "array", "items": {"$ref": "#/components/schemas/DockerObject"}}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}]
+    },
+    {
+      "name": "containers.watch",
+      "summary": "Send the Docker events of one container until the client closes the connection.",
+      "description": "Stream method. Each event is a notification stream.data with stream \"event\" and the event as base64 JSON. The command line of an exec event is removed. There is no response, except the error -32002 if the Docker events stop. Power argument: the container.",
+      "paramStructure": "by-name",
+      "params": [
+        {"name": "containers", "required": true, "description": "Exactly one container name.",
+         "schema": {"type": "array", "minItems": 1, "maxItems": 1, "items": {"$ref": "#/components/schemas/ContainerName"}}}
+      ],
+      "result": {"name": "none", "schema": {"type": "null"}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}, {"$ref": "#/components/errors/InvalidParams"}],
+      "x-notifications": ["stream.data"]
+    },
+    {
+      "name": "containers.control",
+      "summary": "Start, stop or restart a container.",
+      "description": "Power argument: the container. Free argument: the action.",
+      "paramStructure": "by-name",
+      "params": [
+        {"name": "container", "required": true, "schema": {"$ref": "#/components/schemas/ContainerName"}},
+        {"name": "action", "required": true, "schema": {"type": "string", "enum": ["start", "stop", "restart"]}}
+      ],
+      "result": {"name": "done", "schema": {"type": "object", "additionalProperties": false}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}, {"$ref": "#/components/errors/InvalidParams"}]
+    },
+    {
+      "name": "containers.run",
+      "summary": "Create and start a container, send its output, then give its exit code.",
+      "description": "Stream method. Each part of stdout and stderr is a notification stream.data. The response gives the exit code. Power arguments: image, user, network, the mount sources and modes, timeout_s. Free arguments: args, env, tmpfs and the mount targets. The fixed constraints of the daemon apply to each container, e.g. a read-only root filesystem, no capabilities, no root user, limits of memory, CPUs and processes. The daemon stops the container after timeout_s or when the client closes the connection.",
+      "paramStructure": "by-name",
+      "params": [
+        {"name": "image", "required": true, "description": "<repository>:<tag>@<digest>", "schema": {"type": "string", "minLength": 1}},
+        {"name": "user", "required": false, "description": "<uid>:<gid>; not 0. The default is the user of the caller.", "schema": {"type": "string", "pattern": "^[0-9]+:[0-9]+$"}},
+        {"name": "network", "required": false, "description": "The default is none. Not host, not container:<name>.", "schema": {"type": "string", "minLength": 1}},
+        {"name": "env", "required": false, "schema": {"type": "object", "additionalProperties": {"type": "string"}}},
+        {"name": "tmpfs", "required": false, "schema": {"type": "array", "items": {"type": "string"}}},
+        {"name": "mounts", "required": false, "schema": {"type": "array", "items": {"$ref": "#/components/schemas/Mount"}}},
+        {"name": "args", "required": false, "schema": {"type": "array", "items": {"type": "string"}}},
+        {"name": "timeout_s", "required": false, "description": "The default is 900.", "schema": {"type": "integer", "minimum": 1}}
+      ],
+      "result": {"name": "run", "schema": {"type": "object", "additionalProperties": false, "required": ["exit_code"],
+        "properties": {"exit_code": {"type": "integer"}}}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}, {"$ref": "#/components/errors/InvalidParams"}],
+      "x-notifications": ["stream.data"]
+    },
+    {
+      "name": "containers.read_file",
+      "summary": "Give the content of one regular file in a container, up to 1 MiB.",
+      "description": "Power arguments: the container and the path. The path is absolute and normalized. A link or a file that is not regular is refused.",
+      "paramStructure": "by-name",
+      "params": [
+        {"name": "container", "required": true, "schema": {"$ref": "#/components/schemas/ContainerName"}},
+        {"name": "path", "required": true, "schema": {"type": "string", "pattern": "^/"}}
+      ],
+      "result": {"name": "file", "schema": {"type": "object", "additionalProperties": false, "required": ["data"],
+        "properties": {"data": {"type": "string", "contentEncoding": "base64"}}}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}, {"$ref": "#/components/errors/InvalidParams"}]
+    },
+    {
+      "name": "compose.update_services",
+      "summary": "Pull the images of services of a compose project and recreate the services.",
+      "description": "Power argument: the project. Free argument: the services. Runs docker compose pull, then docker compose up --detach --no-deps if the pull succeeds.",
+      "paramStructure": "by-name",
+      "params": [
+        {"name": "project", "required": true, "schema": {"type": "string", "minLength": 1}},
+        {"name": "services", "required": false, "schema": {"type": "array", "items": {"type": "string", "minLength": 1}}}
+      ],
+      "result": {"name": "job", "schema": {"$ref": "#/components/schemas/JobResult"}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}, {"$ref": "#/components/errors/InvalidParams"}]
+    },
+    {
+      "name": "deploy.run_script",
+      "summary": "Run deploy.sh of a deploy folder.",
+      "description": "Power argument: the folder.",
+      "paramStructure": "by-name",
+      "params": [
+        {"name": "folder", "required": true, "schema": {"type": "string", "pattern": "^/"}}
+      ],
+      "result": {"name": "job", "schema": {"$ref": "#/components/schemas/JobResult"}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}, {"$ref": "#/components/errors/InvalidParams"}]
+    },
+    {
+      "name": "packages.upgrade",
+      "summary": "Run apt-get update, then upgrade the given packages.",
+      "paramStructure": "by-name",
+      "params": [
+        {"name": "packages", "required": true, "schema": {"type": "array", "minItems": 1,
+          "items": {"type": "string", "pattern": "^[a-z0-9][a-z0-9+.-]+$"}}}
+      ],
+      "result": {"name": "job", "schema": {"$ref": "#/components/schemas/PackageJobResult"}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}, {"$ref": "#/components/errors/InvalidParams"}]
+    },
+    {
+      "name": "packages.autoremove",
+      "summary": "Run apt-get autoremove --purge.",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {"name": "job", "schema": {"$ref": "#/components/schemas/PackageJobResult"}},
+      "errors": [{"$ref": "#/components/errors/NotGranted"}, {"$ref": "#/components/errors/Failed"}]
+    }
+  ],
+  "components": {
+    "schemas": {
+      "ContainerName": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+      "DockerObject": {"type": "object", "description": "A container or an image as the Docker Engine API lists it, without Env."},
+      "Mount": {
+        "type": "object", "additionalProperties": false, "required": ["source", "target"],
+        "properties": {
+          "source": {"type": "string", "description": "An absolute host path, or image:<id>."},
+          "target": {"type": "string", "pattern": "^/"},
+          "mode": {"type": "string", "enum": ["ro", "rw"], "default": "ro"}
+        }
+      },
+      "JobResult": {
+        "type": "object", "additionalProperties": false, "required": ["exit_code", "output"],
+        "properties": {
+          "exit_code": {"type": "integer"},
+          "output": {"type": "string", "description": "The end of stdout and stderr of the last unit of the job."}
+        }
+      },
+      "PackageJobResult": {
+        "type": "object", "additionalProperties": false, "required": ["exit_code", "output", "reboot_required"],
+        "properties": {
+          "exit_code": {"type": "integer"},
+          "output": {"type": "string"},
+          "reboot_required": {"type": "boolean"}
+        }
+      },
+      "StreamData": {
+        "type": "object", "additionalProperties": false, "required": ["stream", "data"],
+        "properties": {
+          "stream": {"type": "string", "enum": ["stdout", "stderr", "event"]},
+          "data": {"type": "string", "contentEncoding": "base64"}
+        }
+      }
+    },
+    "errors": {
+      "NotGranted": {"code": -32001, "message": "not granted", "data": "No grant entry of the caller covers the request. The error gives no detail."},
+      "Failed": {"code": -32002, "message": "failed", "data": "The operation could not be done."},
+      "InvalidParams": {"code": -32602, "message": "invalid params", "data": "A parameter is missing, unknown or has a wrong type or value."}
+    }
+  },
+  "x-server-notifications": {
+    "stream.data": {
+      "description": "A notification from the daemon to the client during a stream method: a JSON-RPC request object without id, with the method stream.data.",
+      "params": {"$ref": "#/components/schemas/StreamData"}
+    }
+  },
+  "x-standard-errors": {
+    "description": "The JSON-RPC 2.0 errors also apply: -32700 parse error, -32600 invalid request, -32601 method not found. After -32700 the daemon closes the connection."
+  }
+}

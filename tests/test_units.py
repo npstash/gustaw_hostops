@@ -83,6 +83,9 @@ def test_units_have_the_settings_of_the_design() -> None:
 
 
 def test_shell_scripts_have_lf_line_endings() -> None:
-    for script in (PROJECT / "run.sh", PROJECT / "packaging" / "create-user.sh"):
+    packaging = PROJECT / "packaging"
+    scripts = [PROJECT / "run.sh"] + [packaging / name for name in
+                                      ("create-user.sh", "build-deb.sh", "postinst", "prerm", "postrm")]
+    for script in scripts:
         assert b"\r\n" not in script.read_bytes(), script.name
     assert (PROJECT / ".gitattributes").read_text().splitlines()[0] == "* text=auto eol=lf"

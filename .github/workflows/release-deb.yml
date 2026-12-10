@@ -1,0 +1,107 @@
+name: Release deb
+
+# A tag gustaw-hostops-vX.Y.Z builds the apt package gustaw-hostops and attaches it to a GitHub release.
+# The tests run first on each supported Python. The tag version must equal packaging/VERSION.
+# The release is immutable: the job creates it only after the install test in each Ubuntu container passed.
+
+on:
+  push:
+    tags: ['gustaw-hostops-v*']
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        python: ['3.12', '3.14']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: bash run.sh test
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that the tag version equals packaging/VERSION
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="$(tr -d '[:space:]' < packaging/VERSION)"
+          if [ "$TAG" != "gustaw-hostops-v$version" ]; then
+            echo "The tag $TAG does not match the version $version of packaging/VERSION." >&2
+            exit 1
+          fi
+      - name: Build the package
+        run: bash packaging/build-deb.sh dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb
+          path: dist/*.deb
+          if-no-files-found: error
+
+  install-test:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'ubuntu:26.04']
+    container: ${{ matrix.image }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+      - name: Install the package
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ./dist/gustaw-hostops_*_all.deb
+      - name: Check the installation
+        run: |
+          set -eux
+          getent passwd gustaw
+          getent group gustaw
+          test "$(stat -c '%U:%G %a' /run/gustaw)" = "root:gustaw 750"
+          PYTHONPATH=/opt/gustaw-hostops/src /opt/gustaw-hostops/.venv/bin/python -c 'import gustaw_hostops'
+          PYTHONPATH=/opt/gustaw-hostops/src /opt/gustaw-hostops/.venv/bin/python -c 'import gustaw_hostops.daemon'
+          /opt/gustaw-hostops/.venv/bin/python /opt/gustaw-hostops/src/main.py --help
+          # Without a configuration the units stay disabled.
+          test ! -e /etc/systemd/system/sockets.target.wants/gustaw-hostops.socket
+          test -z "$(find /opt/gustaw-hostops -path /opt/gustaw-hostops/.venv -prune -o -perm /022 -print)"
+      - name: Purge the package
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -eux
+          apt-get purge -y gustaw-hostops
+          test ! -e /opt/gustaw-hostops
+          test ! -e /usr/lib/systemd/system/gustaw-hostops.service
+          getent passwd gustaw
+
+  release:
+    needs: install-test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: deb
+          path: dist
+      - name: Write the SHA-256 of the package
+        run: cd dist && sha256sum *.deb > SHA256SUMS
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release create "$TAG" dist/*.deb dist/SHA256SUMS --repo "$GITHUB_REPOSITORY" \
+            --title "$TAG" --notes "apt package of $TAG."

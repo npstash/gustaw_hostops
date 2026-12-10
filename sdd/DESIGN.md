@@ -418,11 +418,12 @@ The configuration file `/etc/gustaw-hostops/hostops.yaml`:
 
 | Path | Owner, mode | Content |
 | --- | --- | --- |
-| `/opt/gustaw-hostops/` | root, not writable by others | Code and venv of the daemon. Readable by all users, so that a host scan covers it. |
+| `/opt/gustaw-hostops/` | root, not writable by others | Code (`src/`), `requirements.txt`, `packaging/create-user.sh` and venv (`.venv/`) of the daemon. Readable by all users, so that a host scan covers it. |
 | User and group `gustaw` | system user, locked password, home `0750` | The user of the client containers and the group of the socket. `packaging/create-user.sh` makes them. The package owns them. |
 | `/etc/gustaw-hostops/hostops.yaml` | root | The configuration. |
-| `/etc/systemd/system/gustaw-hostops.service`, `gustaw-hostops.socket` | root | The units. |
-| `/etc/tmpfiles.d/gustaw-hostops.conf` | root | The tmpfiles entry of `/run/gustaw`. |
+| `/usr/lib/systemd/system/gustaw-hostops.service`, `gustaw-hostops.socket` | root | The units. |
+| `/usr/lib/tmpfiles.d/gustaw-hostops.conf` | root | The tmpfiles entry of `/run/gustaw`. A file of the same name in `/etc/tmpfiles.d/` replaces it. |
+| `/usr/share/doc/gustaw-hostops/hostops.example.yaml` | root | The configuration example. |
 | `/run/gustaw/` | root:gustaw, `0750` | The folder of the sockets of the gustaw host daemons. The socket `hostops.sock` has mode `0660` and group `gustaw`. |
 | `/var/lib/gustaw-hostops/exports/` | root, `0700` | The image tar files of `containers.run`. |
 | `<deploy folder>/hostops-grants*.yaml` | deployer | The grants of a client. |
@@ -472,14 +473,34 @@ The service unit also sets `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `P
 
 | Dependency | Container | Use |
 | --- | --- | --- |
-| Python 3.11 or later, own venv | hostops, client library | Runtime |
+| Python 3.12 to 3.14 (`python3`, `python3-venv`), own venv | hostops | Runtime |
+| Python 3.11 or later | client library | Runtime |
 | `peercred-rpc` | hostops | RPC server, peer identification, grants loader, audit log |
 | Docker Engine API | hostops | Operations |
 | Docker SDK for Python | hostops | Engine API |
 | PyYAML (`safe_load` only) | hostops | Compose files, configuration |
 | `systemd-run` | hostops | Transient units |
 
-### 9.4 Test phases
+### 9.4 Installation
+
+The apt package `gustaw-hostops` installs `hostops`. `packaging/build-deb.sh` builds it, and the workflow
+`release-deb.yml` publishes it. The package has the architecture `all` and needs `python3` (3.12 to 3.14),
+`python3-venv`, `systemd` and `docker.io` or `docker-ce`. Section 8.3 gives its files.
+
+| Maintainer script | Action |
+| --- | --- |
+| `postinst configure` | Makes `/opt/gustaw-hostops/.venv` with `python3 -m venv`. Makes it again if its Python version is not the version of `python3`. Installs `requirements.txt` with pip; a pip failure stops the postinst. Runs `create-user.sh` and `systemd-tmpfiles --create`. If systemd runs: `systemctl daemon-reload`. Then, if `/etc/gustaw-hostops/hostops.yaml` exists, enables and restarts the socket unit and the service unit; a failed restart gives a warning. Else it prints the steps of the configuration. |
+| `prerm remove` | Stops and disables the units. Deletes the `__pycache__` folders in `/opt/gustaw-hostops/src/`. |
+| `postrm remove` | Deletes `/opt/gustaw-hostops/.venv` and the empty folders of `/opt/gustaw-hostops/`. |
+| `postrm purge` | Also deletes `/var/lib/gustaw-hostops/`. The configuration in `/etc/gustaw-hostops/` and the user `gustaw` stay. |
+
+The postinst does not write the configuration: only the administrator gives `deploy_root`. Without systemd, e.g.
+in a container, the postinst does not use `systemctl`.
+
+The client library is the wheel `gustaw-hostops-client` of `pyproject.toml`. The workflow `release-client.yml`
+publishes it. A client project pins the wheel by the URL of its GitHub release.
+
+### 9.5 Test phases
 
 | Phase | Folder or tool |
 | --- | --- |

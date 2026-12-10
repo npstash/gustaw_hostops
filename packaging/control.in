@@ -1,0 +1,17 @@
+Package: gustaw-hostops
+Version: @VERSION@
+Architecture: all
+Maintainer: npstash <45963326+npstash@users.noreply.github.com>
+Installed-Size: @INSTALLED_SIZE@
+Depends: python3 (>= 3.12), python3 (<< 3.15), python3-venv, systemd, docker.io | docker-ce
+Section: admin
+Priority: optional
+Homepage: https://github.com/npstash/gustaw_hostops
+Description: host and Docker operations for the gustaw service containers
+ The daemon hostops does host and Docker operations for service containers
+ that have no Docker socket. It serves JSON-RPC 2.0 on the Unix socket
+ /run/gustaw/hostops.sock. The kernel and Docker identify each caller, and
+ grants files in the deploy folder of each caller limit its operations.
+ .
+ The postinst makes the venv in /opt/gustaw-hostops/.venv with pip and the
+ pinned requirements. It needs network access to GitHub and PyPI.

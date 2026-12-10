@@ -19,14 +19,15 @@ plan is in [sdd/STP.md](sdd/STP.md).
 | `src/gustaw_hostops_client/` | The client. `pyproject.toml` builds only this package as the wheel `gustaw-hostops-client`. |
 | `config/hostops.example.yaml` | The configuration example. |
 | `systemd/` | The service unit, the socket unit and the tmpfiles entry of `/run/gustaw`. |
+| `packaging/` | The apt package `gustaw-hostops`: `VERSION`, `control.in`, the maintainer scripts and `build-deb.sh`. |
 | `packaging/create-user.sh` | Makes the user and the group `gustaw`. The postinst of the apt package runs it. |
+| `.github/workflows/` | The tests, the release of the apt package and the release of the client wheel. |
 | `run.sh` | The runtime in `.venv/` and the tests: `./run.sh test`. |
 
 ## Dependencies
 
 The daemon uses the library `peercred-rpc`: the socket server, the peer identification, the grants loader and the
-audit log. `run.sh` installs it into `.venv/` from the workspace folder `../../peercred-rpc`. If the folder does
-not exist, run `setup.sh` of the workspace.
+audit log. `requirements.txt` pins its wheel by the URL of its GitHub release. `run.sh` installs it into `.venv/`.
 
 The client has no dependencies. It does not use the code of the daemon.
 
@@ -45,6 +46,30 @@ deploy_root: /home/<deployer>/containers
 - The fixed constraints of `containers.run` are constants in `src/gustaw_hostops/constants.py`. No configuration
   changes them.
 
+## Installation
+
+Add the apt source of the gustaw packages, then install the package:
+
+```bash
+echo 'deb [trusted=yes] https://npstash.github.io/apt stable main' | sudo tee /etc/apt/sources.list.d/npstash.list
+sudo apt update
+sudo apt install gustaw-hostops
+```
+
+The postinst makes the venv with pip: it needs network access to GitHub and PyPI. It makes the user `gustaw` and
+`/run/gustaw`. The units stay disabled until the configuration exists. Then write the configuration and start the
+units:
+
+```bash
+sudo install -D -m 0644 /usr/share/doc/gustaw-hostops/hostops.example.yaml /etc/gustaw-hostops/hostops.yaml
+sudo editor /etc/gustaw-hostops/hostops.yaml        # set deploy_root
+sudo systemctl enable --now gustaw-hostops.socket gustaw-hostops.service
+```
+
+An upgrade of the package restarts the units if the configuration exists. `apt remove` stops and disables the
+units and deletes the venv. `apt purge` also deletes `/var/lib/gustaw-hostops`. The configuration and the user
+`gustaw` stay.
+
 ## Target host
 
 The daemon runs as the unit `gustaw-hostops.service` on a host with systemd and Docker Engine. The socket unit
@@ -52,14 +77,15 @@ makes the socket `/run/gustaw/hostops.sock` with the group `gustaw` and the mode
 the folder `/run/gustaw` with the owner `root:gustaw` and the mode `0750`. This project owns this folder. Other
 daemons of the host put their sockets into it through their configuration.
 
-The installation needs these steps. The apt package `gustaw-hostops` does them:
+The apt package `gustaw-hostops` does these steps. Step 4 and step 5 need the administrator:
 
 1. Run `packaging/create-user.sh` as root. It makes the system user `gustaw` and its group, if they do not
    exist: a locked password and a home folder of mode `0750`. It stops if `gustaw` is in the group `docker`,
    `sudo` or `admin`.
-2. Put the code into `/opt/gustaw-hostops/src/`, and a venv with the wheel `peercred-rpc` and
-   `requirements.txt` into `/opt/gustaw-hostops/.venv/`. All files belong to root.
-3. Install the units and the tmpfiles entry. Make `/run/gustaw`.
+2. Put the code into `/opt/gustaw-hostops/src/`, and a venv with the packages of `requirements.txt` into
+   `/opt/gustaw-hostops/.venv/`. All files belong to root.
+3. Install the units into `/usr/lib/systemd/system/` and the tmpfiles entry as
+   `/usr/lib/tmpfiles.d/gustaw-hostops.conf`. Make `/run/gustaw`.
 4. Write `/etc/gustaw-hostops/hostops.yaml` from the example, with the deploy root of the host.
 5. Enable and start `gustaw-hostops.socket` and `gustaw-hostops.service`.
 
@@ -91,7 +117,14 @@ Do these steps for each client service:
 
 ### Client library
 
-Install the wheel `gustaw-hostops-client`. Make a client with a preset:
+Install the wheel `gustaw-hostops-client` from its GitHub release. Put this line into the `requirements.txt` of the
+client project:
+
+```text
+gustaw-hostops-client @ https://github.com/npstash/gustaw_hostops/releases/download/gustaw-hostops-client-v1.0.0/gustaw_hostops_client-1.0.0-py3-none-any.whl
+```
+
+Make a client with a preset:
 
 ```python
 from gustaw_hostops_client import RunSpec, hostops_client
@@ -140,7 +173,22 @@ journalctl -u gustaw-hostops.service | grep AUDIT
 ```bash
 ./run.sh test        # all tests, mypy in strict mode and the lint of explicit Any
 ./run.sh --config <file>
+packaging/build-deb.sh [OUT_DIR]   # the apt package into OUT_DIR, default dist/; needs no root
 ```
+
+## Releases
+
+The releases are immutable. Each tag starts a workflow:
+
+| Tag | Workflow | Release files |
+| --- | --- | --- |
+| `gustaw-hostops-vX.Y.Z` | `release-deb.yml` | `gustaw-hostops_X.Y.Z_all.deb`, `SHA256SUMS` |
+| `gustaw-hostops-client-vX.Y.Z` | `release-client.yml` | `gustaw_hostops_client-X.Y.Z-py3-none-any.whl`, `SHA256SUMS` |
+
+- The version of the tag must be the version in `packaging/VERSION` or `pyproject.toml`.
+- Both workflows run the tests on Python 3.12 and 3.14 first.
+- `release-deb.yml` installs the package in `ubuntu:24.04` and `ubuntu:26.04` containers, checks it and purges it.
+  It creates the release only after these checks.
 
 The tests use a fake Docker Engine and a fake runner of `systemd-run`. They run the methods in a real
 `peercred-rpc` server with a test caller. They need no Docker.

@@ -1,0 +1,26 @@
+#!/bin/sh
+# postrm of gustaw-hostops: delete the venv; at purge also delete the state folder.
+# The configuration in /etc/gustaw-hostops and the user gustaw stay.
+set -e
+
+ROOT=/opt/gustaw-hostops
+
+case "$1" in
+    remove|purge)
+        rm -rf "$ROOT/.venv"
+        # dpkg keeps a folder that was not empty: remove the empty folders of the code.
+        if [ -d "$ROOT" ]; then
+            find "$ROOT" -depth -type d -empty -delete
+        fi
+        if [ "$1" = purge ]; then
+            # The image tar files of containers.run (StateDirectory of the service unit).
+            rm -rf /var/lib/gustaw-hostops
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    upgrade|failed-upgrade|abort-install|abort-upgrade|disappear) ;;
+    *) echo "postrm called with an unknown argument: $1" >&2; exit 1 ;;
+esac
+exit 0

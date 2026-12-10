@@ -1,0 +1,54 @@
+#!/bin/sh
+# postinst of gustaw-hostops: make the venv, the user gustaw and /run/gustaw, then start the units if the
+# configuration exists.
+set -e
+
+ROOT=/opt/gustaw-hostops
+VENV="$ROOT/.venv"
+CONFIG=/etc/gustaw-hostops/hostops.yaml
+UNITS="gustaw-hostops.socket gustaw-hostops.service"
+
+case "$1" in
+    configure) ;;
+    abort-upgrade|abort-remove|abort-deconfigure) exit 0 ;;
+    *) echo "postinst called with an unknown argument: $1" >&2; exit 1 ;;
+esac
+
+umask 022
+
+# Make the venv again when its Python version is not the version of python3, or when it does not run.
+version_of() { "$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null || true; }
+if [ -d "$VENV" ] && [ "$(version_of "$VENV/bin/python")" != "$(version_of python3)" ]; then
+    echo "gustaw-hostops: the Python version of $VENV is not the version of python3: making the venv again"
+    rm -rf "$VENV"
+fi
+[ -x "$VENV/bin/python" ] || python3 -m venv "$VENV"
+if ! "$VENV/bin/python" -m pip install --no-input --disable-pip-version-check -r "$ROOT/requirements.txt"; then
+    echo "gustaw-hostops: error: pip cannot install $ROOT/requirements.txt into $VENV." >&2
+    echo "gustaw-hostops: the installation needs network access to GitHub and PyPI. Correct the cause, then run: dpkg --configure gustaw-hostops" >&2
+    exit 1
+fi
+
+"$ROOT/packaging/create-user.sh"
+systemd-tmpfiles --create /usr/lib/tmpfiles.d/gustaw-hostops.conf
+
+# A container or a chroot has no running systemd. Then do not use systemctl.
+if [ ! -d /run/systemd/system ]; then
+    echo "gustaw-hostops: systemd is not running: the units are not enabled and not started."
+    exit 0
+fi
+systemctl daemon-reload
+if [ -f "$CONFIG" ]; then
+    systemctl enable $UNITS
+    if ! systemctl restart $UNITS; then
+        echo "gustaw-hostops: warning: the units do not start. Run: journalctl -u gustaw-hostops.service" >&2
+    fi
+else
+    cat <<MSG
+gustaw-hostops: the configuration $CONFIG does not exist. The units stay disabled. Do these steps:
+  1. install -D -m 0644 /usr/share/doc/gustaw-hostops/hostops.example.yaml $CONFIG
+  2. Set deploy_root in $CONFIG to the deploy root of the deployer.
+  3. systemctl enable --now $UNITS
+MSG
+fi
+exit 0

@@ -1,4 +1,4 @@
-# The socket of hostops (DESIGN 9.2). It stays when the daemon restarts.
+# The socket of hostops. It stays when the daemon restarts.
 [Unit]
 Description=gustaw hostops socket
 

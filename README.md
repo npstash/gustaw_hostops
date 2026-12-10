@@ -1,204 +1,150 @@
-# gustaw_vaultkeeper
+# gustaw_hostops
 
-Two host daemons for the gustaw services `gustaw_agent_broker`, `gustaw_claude_server` and `gustaw_security_scanner`:
+The host operation daemon `hostops` of the gustaw services, and its client library.
 
-- `vaultkeeper` gives each service container the vault credentials of its grants.
-- `hostops` does host and Docker operations for service containers without a Docker socket.
+- `hostops` does host and Docker operations for service containers that have no Docker socket.
+- `gustaw_hostops_client` is the typed client of the protocol, blocking and with asyncio.
 
-A caller holds no secret. The kernel and Docker identify each caller. The design is in
-[sdd/DESIGN.md](sdd/DESIGN.md). The test plan is in [sdd/STP.md](sdd/STP.md).
+The kernel and Docker identify each caller. A caller holds no secret. The protocol is JSON-RPC 2.0 over a Unix
+socket: [hostops.openrpc.json](hostops.openrpc.json). The design is in [sdd/DESIGN.md](sdd/DESIGN.md). The test
+plan is in [sdd/STP.md](sdd/STP.md).
 
 ## Files
 
 | Path | Content |
 | --- | --- |
-| `src/main.py` | Start of `vaultkeeper`, `hostops` and the install helper. |
-| `src/gustaw_vaultkeeper/` | The code of both daemons and of their shared components. |
-| `systemd/` | The service units, the socket units and the tmpfiles entry of `/run/gustaw`. |
-| `install.sh` | The installation and the enrolment on the target host. |
+| `hostops.openrpc.json` | The protocol: the methods, the notification `stream.data` and the error codes. |
+| `src/main.py` | The start of the daemon. |
+| `src/gustaw_hostops/` | The daemon: the methods and the operations. |
+| `src/gustaw_hostops_client/` | The client. `pyproject.toml` builds only this package as the wheel `gustaw-hostops-client`. |
+| `config/hostops.example.yaml` | The configuration example. |
+| `systemd/` | The service unit, the socket unit and the tmpfiles entry of `/run/gustaw`. |
+| `packaging/create-user.sh` | Makes the user and the group `gustaw`. The postinst of the apt package runs it. |
 | `run.sh` | The runtime in `.venv/` and the tests: `./run.sh test`. |
-| `dependencies.txt` | The folders of maya-agent-kit. `credstore` is in `tools/auth` of it. |
 
-## Target host
+## Dependencies
 
-Ubuntu with systemd, Docker Engine and a TPM 2.0. Install these packages before `install.sh`:
+The daemon uses the library `peercred-rpc`: the socket server, the peer identification, the grants loader and the
+audit log. `run.sh` installs it into `.venv/` from the workspace folder `../../peercred-rpc`. If the folder does
+not exist, run `setup.sh` of the workspace.
 
-| Package | Use |
-| --- | --- |
-| `libtss2-rc` | `systemd-creds` uses the TPM with it. Without it, `systemd-analyze has-tpm2` gives `partial`. |
-| `python3-venv` | The venv of the daemons. |
-| `sudo` | The sudoers drop-in of the user `gustaw`. |
-
-`install.sh` installs no package. If a package is missing, it stops and gives the package name.
+The client has no dependencies. It does not use the code of the daemon.
 
 ## Configuration
 
-Write `config/vaultkeeper.yaml` in the deployment project of the host. List each vault that
-`vaultkeeper` opens:
+The daemon reads `/etc/gustaw-hostops/hostops.yaml`. The option `--config` gives another file. Only `deploy_root`
+is required. The example with each key and its default is [config/hostops.example.yaml](config/hostops.example.yaml).
 
 ```yaml
-vaults:
-  - name: vault-example                                  # the folder name of the vault
-    home: /home/<deployer>/<workspace>/vaults/vault-example   # the vault clone of the deployer
+deploy_root: /home/<deployer>/containers
 ```
 
-- Use a home path with letters, digits and `._/@+-` only.
-- `hostops` has no configuration file. Its limits are constants in `src/gustaw_vaultkeeper/constants.py`.
+- The grants folder of each caller must be in `deploy_root`.
+- Without `socket`, the daemon takes the socket of `gustaw-hostops.socket`: `/run/gustaw/hostops.sock`.
+- `limits` gives the limits of the server: request size, connections, idle time, grants file size.
+- The fixed constraints of `containers.run` are constants in `src/gustaw_hostops/constants.py`. No configuration
+  changes them.
 
-## Installation
+## Target host
 
-Run `install.sh` from a clone of this project as the deployer, with sudo:
+The daemon runs as the unit `gustaw-hostops.service` on a host with systemd and Docker Engine. The socket unit
+makes the socket `/run/gustaw/hostops.sock` with the group `gustaw` and the mode `0660`. The tmpfiles entry makes
+the folder `/run/gustaw` with the owner `root:gustaw` and the mode `0750`. This project owns this folder. Other
+daemons of the host put their sockets into it through their configuration.
 
-```bash
-sudo ./install.sh --config <deployment project>/config/vaultkeeper.yaml
-```
+The installation needs these steps. The apt package `gustaw-hostops` does them:
 
-`install.sh` does these steps (DESIGN flow 7.5):
-
-1. It stops if the TPM support is not complete, or if a package is missing.
-2. It copies the code to `/opt/gustaw_vaultkeeper/` and the auth tool to `/opt/gustaw_vaultkeeper/maya/tools/auth/`.
-   It makes the venv in `/opt/gustaw_vaultkeeper/.venv/`. All files belong to root.
-3. It checks the configuration. If it is not valid, it stops before a change in `/etc`.
-4. It makes the system user `gustaw` and its group, if they do not exist.
-   - The home folder has mode `0750`. The password is locked.
-   - It stops if `gustaw` is in the group `docker`, `sudo` or `admin`.
-   - It adds the deployer to the group `gustaw`.
-   - It writes `/etc/sudoers.d/gustaw`: the deployer runs commands as `gustaw` without a password.
-5. It copies the configuration to `/etc/gustaw_vaultkeeper/vaultkeeper.yaml`. It writes the drop-in `/etc/systemd/system/gustaw-vaultkeeper.service.d/vaults.conf`:
-   - `BindReadOnlyPaths=` of each vault clone to `/run/gustaw-vaultkeeper/vaults/<vault name>`;
-   - one `LoadCredentialEncrypted=credstore.<recipient>:/etc/credstore.encrypted/credstore.<recipient>.cred`: the key passphrase of `vaultkeeper` for each vault;
-   - `BindReadOnlyPaths=` of the deploy root `<deployer home>/containers`, at the same path.
-6. It installs the units and makes `/run/gustaw`.
-7. It enrols `vaultkeeper` in each vault that has no key of it. See "Enrolment".
-8. It enables and restarts the socket units and the service units.
-
-Run `install.sh` again for an update of the code, of the configuration or of the units.
-
-## Enrolment
-
-`vaultkeeper` has its own clone key in each vault. Its recipient name is `vaultkeeper-<short host name>` in each vault.
-One systemd credential `credstore.vaultkeeper-<host>` holds the key passphrase for each vault.
-
-For each vault without a key of `vaultkeeper`, `install.sh` runs the enrol command of the vault tool:
-`enrol vaultkeeper-<host> --provider systemd-creds`. The command does these steps:
-
-1. It uses the key passphrase in `/etc/credstore.encrypted/credstore.vaultkeeper-<host>.cred`. If the file
-   does not exist, it makes a random key passphrase, and `systemd-creds encrypt --with-key=host+tpm2` writes
-   it to the file. The TPM of this host is necessary to read it. The command never replaces the file.
-2. It makes the clone key `clone.vaultkeeper-<host>.key` in the vault clone, encrypted with the key passphrase.
-3. It writes the enrolment request `recipients/vaultkeeper-<host>.pub` and `.inf`. If a clone key in the vault
-   home or the passphrase that you type opens the vault, it approves the enrolment at once.
-
-Then `install.sh` sets mode `0644` on the key file. It gives the new files to the owner of the vault clone.
-It does not commit and does not push.
-
-Then do these steps as the deployer:
-
-1. In the vault clone on the host, commit and push `recipients/vaultkeeper-<host>.pub` and `.inf`.
-2. In another clone of the vault, pull. Then approve the request with the `credentials` skill.
-   Compare the fingerprint with the output of `install.sh`.
-3. Commit and push the approval. Then pull the vault clone on the host.
-4. `vaultkeeper` opens the vault at the next request. A restart is not necessary.
-
-Do not back up the `.cred` file. It is useless without the TPM of this host. To recover, delete the key
-file of `vaultkeeper` in each vault and the `.cred` file, then run `install.sh` again. Enrol again in each vault.
-
-## SSH key for gustaw
-
-`install.sh` gives `gustaw` no SSH key. To log in as `gustaw`, e.g. with VS Code, add a key by hand:
-
-```bash
-sudo -u gustaw mkdir -p -m 0700 ~gustaw/.ssh
-sudo -u gustaw tee -a ~gustaw/.ssh/authorized_keys < <public key file>
-sudo -u gustaw chmod 0600 ~gustaw/.ssh/authorized_keys
-```
-
-The password of `gustaw` is locked. The SSH server must use PAM (`UsePAM yes`, the Ubuntu default) for a key login.
+1. Run `packaging/create-user.sh` as root. It makes the system user `gustaw` and its group, if they do not
+   exist: a locked password and a home folder of mode `0750`. It stops if `gustaw` is in the group `docker`,
+   `sudo` or `admin`.
+2. Put the code into `/opt/gustaw-hostops/src/`, and a venv with the wheel `peercred-rpc` and
+   `requirements.txt` into `/opt/gustaw-hostops/.venv/`. All files belong to root.
+3. Install the units and the tmpfiles entry. Make `/run/gustaw`.
+4. Write `/etc/gustaw-hostops/hostops.yaml` from the example, with the deploy root of the host.
+5. Enable and start `gustaw-hostops.socket` and `gustaw-hostops.service`.
 
 ## Grants files
 
-A client service has two grants files for each daemon in its deploy folder, beside `compose.yaml`:
+A client service has two grants files in its deploy folder, beside `compose.yaml`:
 
 | File | Source |
 | --- | --- |
-| `<daemon>-grants.yaml` | The client project. A host path is an `.env` variable. |
-| `<daemon>-grants.override.yaml` | The deployment project. The grants that depend on the host. |
+| `hostops-grants.yaml` | The client project. A host path is an `.env` variable. |
+| `hostops-grants.override.yaml` | The deployment project. The grants that depend on the host. |
 
-`<daemon>` is `vaultkeeper` or `hostops`. `prepare.sh` copies the files. The format is in DESIGN section 8.1.
-A changed grants file takes effect at the next request.
+Each key is a method name. The format is in DESIGN section 8.1. A changed grants file takes effect at the next
+request. `peercred-rpc` refuses each request of a caller in these cases:
 
-The daemons refuse each request of a deploy folder in these cases:
-
-- A grants file belongs to a user other than the owner of the deploy folder.
-- A user other than its owner can write a grants file or the deploy folder.
-- A grants file or the deploy folder is a symbolic link.
-- A grants file is not valid, e.g. it has an unknown operation.
-- A container has a writable mount of a grants file, of the deploy folder or of a parent of it.
-
-`vaultkeeper` runs as root without capabilities. Thus it reads the grants only through the mode bits for others:
-
-- Give `<deployer home>/containers` and each deploy folder `o+x`.
-- Give each grants file `o+r`.
+- The grants folder is not in `deploy_root`, is a link, or another user can write it.
+- A grants file is a link, belongs to a user other than the owner of the folder, or another user can write it.
+- A grants file is not valid, e.g. it has an unknown method.
+- A container has a writable mount of a grants file, of the grants folder or of a parent of it.
 
 ## Clients
 
-Do these steps for each service (DESIGN flow 7.6):
+Do these steps for each client service:
 
-1. Run the container as `gustaw`, with `security_opt: [no-new-privileges:true]` and a read-only rootfs.
-   Mount `/run/gustaw` read-only into the container. The daemons refuse a container that runs as root.
-2. Remove the vault mounts and `VAULT_TOOL_DIR` from the compose file.
-3. Set the `vaultkeeper` socket in the `credentials` section of its `secrets_proxy` configuration:
+1. Run the container as `gustaw`, with `security_opt: [no-new-privileges:true]` and a read-only root filesystem.
+   The daemon refuses a container that runs as root.
+2. Mount `/run/gustaw` read-only at `/run/gustaw`.
+3. Write the grants files. Deploy the service.
 
-   ```yaml
-   credentials:
-     vault: vault-example
-     vaultkeeper: /run/gustaw/vaultkeeper.sock
-     secrets:
-       api_token: {entry: "<system name>", key: "token"}
-   ```
+### Client library
 
-4. Write its grants files. Deploy the service. Make sure that it works.
-5. Unenrol the old clone key of the service from its vault. Delete the key file.
+Install the wheel `gustaw-hostops-client`. Make a client with a preset:
+
+```python
+from gustaw_hostops_client import RunSpec, hostops_client
+
+client = hostops_client("/run/gustaw/hostops.sock")
+containers = client.containers_list()
+with client.containers_watch("app") as events:
+    for event in events:
+        print(event["Action"])
+output = client.containers_run_output(RunSpec("ghcr.io/example/scanner:1", network="none"))
+```
+
+`async_hostops_client()` gives the same methods for asyncio. Each error is a `HostOpsError`: `NotGrantedError`,
+`FailedError`, `InvalidParamsError`, `TransportError` or `ProtocolError`. For the tests of a client project, use
+the verified fake: `gustaw_hostops_client.fake.fake_hostops(FakeHost(...))`.
 
 ### Protocol
 
-Each request is one JSON object on one line. Each response is one JSON object on one line.
-An error is `{"ok": false, "error": "not-granted | invalid-request | failed"}`.
-
-- `run-container` and `watch-containers` send frames `{"stream": "stdout | stderr | event", "data": "<base64>"}`.
-- Keep the connection open during a stream. `hostops` stops the container when the caller closes the connection.
-- Send each request line completely in `CONNECTION_IDLE_TIMEOUT_S` (60 s). Else the daemon closes the connection.
-- Open at most `CALLER_CONNECTIONS_MAX` (16) connections from one container at the same time. The daemon refuses more.
-- After a stream, the daemon closes the connection.
-- `watch-containers` takes one container in each request: one grant entry gives one container.
-- `upgrade-packages` takes `{"packages": [<name>, ...]}`. It runs `apt-get update`, then the upgrade, in one job.
-- `autoremove-packages` takes no arguments. It runs `apt-get autoremove --purge -y`.
-- `upgrade-packages` and `autoremove-packages` wait up to `APT_LOCK_TIMEOUT_S` (900 s) for a lock of apt or `dpkg`
-  (`-o DPkg::Lock::Timeout`). They set `NEEDRESTART_MODE=l` and `NEEDRESTART_SUSPEND=1`: `needrestart` restarts no service.
-- `update-compose-services` runs `docker compose up --detach --no-deps`: it does not recreate the other services.
-- `update-compose-services`, `run-deploy-script`, `upgrade-packages` and `autoremove-packages` give
-  `{"exit_code", "output"}`. The output is the end of the job output, at most `JOB_OUTPUT_MAX` (1 MiB).
-- `upgrade-packages` and `autoremove-packages` also give `reboot_required`: true if `/run/reboot-required` exists
-  after the job.
+- Each call has its own connection. A stream method closes the connection at its end.
+- `containers.run` and `containers.watch` send the notification `stream.data` for each part of the output.
+- Keep the connection open during a stream. The daemon stops the container when the client closes the connection.
+- Send each request line completely in the idle time limit (60 s). Else the daemon closes the connection.
+- Open at most 16 connections from one container at the same time. The daemon refuses more.
+- `containers.watch` takes exactly one container: one grant entry gives one container.
+- `packages.upgrade` runs `apt-get update`, then the upgrade, in one job. `packages.autoremove` runs
+  `apt-get autoremove --purge -y`. Both wait up to `APT_LOCK_TIMEOUT_S` (900 s) for a lock of apt or `dpkg`.
+- `compose.update_services` runs `docker compose up --detach --no-deps`: it does not recreate the other services.
+- A host job gives `exit_code` and `output`: the end of the job output, at most `JOB_OUTPUT_MAX` (1 MiB). The
+  apt jobs also give `reboot_required`.
 
 ## Operation
 
 ```bash
-systemctl status gustaw-vaultkeeper.service gustaw-hostops.service
-journalctl -u gustaw-vaultkeeper.service -u gustaw-hostops.service | grep AUDIT
+systemctl status gustaw-hostops.service
+journalctl -u gustaw-hostops.service | grep AUDIT
 ```
 
 - Each request writes one audit line: `AUDIT {"time", "daemon", "op", "caller", "details", "result"}`.
-- The audit line has no secret, no `env` value and no system name. A `get` line has the entry ID.
+- The audit line has no `env` value.
 - At the start, `hostops` removes the containers and the image tar files of a former run.
 - At the start, `hostops` logs a warning if `/run` is not a separate mount or a socket is not in `/run`.
-  Then `run-container` refuses the mount source `/`.
+  Then `containers.run` refuses the mount source `/`.
 
 ## Development
 
 ```bash
-./run.sh test        # mypy in strict mode and all tests
+./run.sh test        # all tests, mypy in strict mode and the lint of explicit Any
+./run.sh --config <file>
 ```
 
-The tests use fakes for Docker, `/proc`, the peer credentials and systemd. They need no Docker and no TPM.
-They use the verified fake of `credstore` of maya-agent-kit. Run `setup.sh` of the workspace if it is missing.
+The tests use a fake Docker Engine and a fake runner of `systemd-run`. They run the methods in a real
+`peercred-rpc` server with a test caller. They need no Docker.
+
+`deploy.run_script` and `compose.update_services` check each parent folder of their files up to `/`. Their tests
+have the mark `target_safe_parents`. `conftest.py` skips them if a parent of the clone is a link, has another
+owner than root or the user, or is writable by other users, e.g. a folder of mode `0777`.

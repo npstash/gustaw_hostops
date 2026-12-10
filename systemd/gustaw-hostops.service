@@ -1,5 +1,5 @@
-# hostops (DESIGN 5.3 and 9.2): root with the hardening that its operations allow. The slow operations
-# run in transient units (systemd-run): they do not get this hardening.
+# hostops: root with the hardening that its operations allow. The slow operations run in transient units
+# (systemd-run): they do not get this hardening.
 [Unit]
 Description=gustaw hostops: host and Docker operations for the gustaw services
 Requires=gustaw-hostops.socket
@@ -8,12 +8,12 @@ After=gustaw-hostops.socket docker.service
 [Service]
 Type=simple
 User=root
-ExecStart=/opt/gustaw_vaultkeeper/.venv/bin/python /opt/gustaw_vaultkeeper/src/main.py hostops
+ExecStart=/opt/gustaw-hostops/.venv/bin/python /opt/gustaw-hostops/src/main.py --config /etc/gustaw-hostops/hostops.yaml
 Restart=on-failure
 RestartSec=5s
 Environment=PYTHONDONTWRITEBYTECODE=1
 
-# CAP_DAC_READ_SEARCH: read the grants files and deploy.sh in the deploy folders of other users.
+# CAP_DAC_READ_SEARCH: read the grants files, the compose files and deploy.sh in the folders of other users.
 CapabilityBoundingSet=CAP_DAC_READ_SEARCH
 AmbientCapabilities=
 NoNewPrivileges=yes

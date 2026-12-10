@@ -1,0 +1,23 @@
+# The configuration of hostops: /etc/gustaw-hostops/hostops.yaml. Only deploy_root is required.
+
+# The grants folder of each caller must be in this folder: the deploy root of the deployer.
+deploy_root: /home/<deployer>/containers
+
+# The pattern of the grants folder of a caller. Fields: {deploy_root}, {deploy_folder}, {project}, {service}.
+# grants_folder: "{deploy_folder}"
+
+# A socket path binds a new socket. Without it, hostops takes the socket of gustaw-hostops.socket.
+# socket: /run/gustaw/hostops.sock
+
+# The folder of the image tar files of containers.run. The Docker Engine must see it.
+# exports: /var/lib/gustaw-hostops/exports
+
+# docker_url: unix:///run/docker.sock
+
+# The limits of the server. The values are the defaults.
+# limits:
+#   request_size_max: 65536          # bytes: the largest request line
+#   connections_max: 64              # connections at the same time
+#   caller_connections_max: 16       # connections of one caller container at the same time
+#   idle_timeout_s: 60               # s: the time limit of one request line, from its start
+#   grants_file_size_max: 1048576    # bytes: the largest grants file

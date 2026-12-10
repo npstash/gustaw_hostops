@@ -1,500 +1,379 @@
-# Design — gustaw_vaultkeeper
+# Design — gustaw_hostops
 
 ## 1. Overview
 
-gustaw_vaultkeeper gives the gustaw service containers their vault credentials and a limited set of host operations.
-A caller holds no secret: the kernel and Docker identify each caller.
+gustaw_hostops gives the gustaw service containers a limited set of host and Docker operations. A caller has no
+Docker socket and holds no secret: the kernel and Docker identify each caller.
 
-The project has two host daemons:
-
-- `vaultkeeper` keeps the vaults open and gives each caller the credentials of its grants.
-- `hostops` does host and Docker operations for containers that have no Docker socket.
+The project has the daemon `hostops` and the client library `gustaw_hostops_client`.
 
 ## 2. Architectural drivers
 
 - Functional requirements: the service variant has no SRS. Section 6 gives the required behaviour.
 - Quality attributes: [QAS.md](QAS.md).
 - Constraints:
-  - Serve only the gustaw services: `gustaw_agent_broker`, `gustaw_claude_server` and `gustaw_security_scanner`.
+  - Serve only the gustaw services, e.g. `gustaw_agent_broker` and `gustaw_security_scanner`.
   - Protect against a compromised service container. The deployer is trusted and has root-equivalent access.
-  - Put no secret into a container: no token, no key and no vault file.
   - Keep `hostops` independent of its clients. It knows no service name, no job and no tool of a client.
   - Keep grants out of the compose files.
   - A grant change takes effect with a normal deploy. It needs no install step.
-  - Use Python. Use the `credstore` library of maya-agent-kit for the vault access.
-  - Run each daemon as a host systemd unit, not as a container.
+  - Use Python. Use the library `peercred-rpc` for the server part.
+  - Run the daemon as a host systemd unit, not as a container.
+  - Implement the server and the client from the protocol document `hostops.openrpc.json` only.
 
 ## 3. System context (C4 level 1)
 
-System boundary: inside are `vaultkeeper`, `hostops` and their shared components.
-Near but outside are the vault clones of the deployer, `credstore`, the `secrets_proxy` of each client, the grants files in the deploy folders, the Docker Engine and systemd.
+System boundary: inside are `hostops` and the client library. Near but outside are the library `peercred-rpc`,
+the grants files in the deploy folders, the Docker Engine, systemd and APT.
 
 ```mermaid
 flowchart TD
-    C[Service container<br/><i>gustaw_agent_broker, gustaw_claude_server, gustaw_security_scanner</i>] -->|gets credentials, JSON lines, Unix socket| S[gustaw_vaultkeeper<br/><i>this system</i>]
-    C -->|requests host operations, JSON lines, Unix socket| S
-    D[Deployer<br/><i>person or agent</i>] -->|deploys, writes grants files, approves enrolment| S
-    S -->|inspects and runs containers, Engine API| E[Docker Engine<br/><i>external system</i>]
-    S -->|reads encrypted vault, files| V[(Vault clones<br/><i>git repositories of the deployer</i>)]
-    S -->|unseals key passphrases, credentials| Y[systemd and TPM<br/><i>external system</i>]
+    C[Service container<br/><i>gustaw_agent_broker, gustaw_security_scanner</i>] -->|host operations, JSON-RPC, Unix socket| S[gustaw_hostops<br/><i>this system</i>]
+    D[Deployer<br/><i>person or agent</i>] -->|deploys, writes grants files| S
+    S -->|inspects, creates and controls containers, Engine API| E[Docker Engine<br/><i>external system</i>]
+    S -->|starts transient units, systemd-run| Y[systemd<br/><i>external system</i>]
     S -->|upgrades packages, apt| A[APT<br/><i>external system</i>]
 ```
 
-- **Service container:** a gustaw service. It calls the daemons through `secrets_proxy` and its own client code.
-- **Deployer:** deploys the containers, writes the grants files through `prepare.sh`, runs `install.sh` and approves the enrolment of `vaultkeeper` in each vault.
+- **Service container:** a gustaw service. It calls `hostops` through the client library.
+- **Deployer:** deploys the containers and writes the grants files through `prepare.sh`.
 - **Docker Engine:** gives the labels and mounts of the callers, and runs the containers that `hostops` creates.
-- **Vault clones:** the vault homes of the deployer. They hold the encrypted vault, the recipients and the encrypted key of `vaultkeeper`.
-- **systemd and TPM:** systemd decrypts the key passphrases with the TPM at the start of the `vaultkeeper` unit.
+- **systemd:** runs the slow operations in transient units.
 - **APT:** the package manager of the target host.
 
 ## 4. Containers (C4 level 2)
 
 ```mermaid
 flowchart TD
-    C[Service container] -->|get, JSON lines, /run/gustaw/vaultkeeper.sock| K
-    C -->|operations, JSON lines, /run/gustaw/hostops.sock| H
-    subgraph S[gustaw_vaultkeeper]
-        K[vaultkeeper<br/><i>Python, systemd unit, root without capabilities</i>]
-        H[hostops<br/><i>Python, systemd unit, root</i>]
+    subgraph C[Service container]
+        L[Client library<br/><i>Python, gustaw_hostops_client</i>]
     end
-    K -->|reads read-only| V[(Vault clones)]
-    K -->|reads passphrases| R[(/run/credentials of the unit)]
-    K -->|inspects containers, Engine API| E[Docker Engine]
-    H -->|inspects, creates, controls containers, Engine API| E
-    K -->|reads| G[(Grants files in the deploy folders)]
-    H -->|reads| G
+    L -->|JSON-RPC 2.0, /run/gustaw/hostops.sock| H
+    subgraph S[gustaw_hostops]
+        H[hostops<br/><i>Python, peercred-rpc, systemd unit, root</i>]
+    end
+    H -->|inspects, creates, controls containers, Engine API| E[Docker Engine]
+    H -->|reads| G[(Grants files in the deploy folders)]
     H -->|starts transient units, systemd-run| Y[systemd]
-    K -->|audit lines| J[(journald)]
-    H -->|audit lines| J
+    H -->|audit lines| J[(journald)]
 ```
 
-- **vaultkeeper:** opens each configured vault at the start. It identifies each caller and gives the credentials that the grants of the caller allow. It runs as root with an empty capability set, so that it can read the Docker API.
-- **hostops:** identifies each caller and does the operations that the grants of the caller allow. It runs as root, because the operations need Docker and APT.
-- **Grants files:** `hostops-grants.yaml`, `vaultkeeper-grants.yaml` and their `.override.yaml` files in the deploy folder of each client. See section 8.1.
-- **Vault clones:** read-only bind mounts into the `vaultkeeper` unit, at `/run/gustaw-vaultkeeper/vaults/<vault name>`.
-
-`vaultkeeper` does not depend on `hostops`. Each daemon reads Docker itself.
+- **hostops:** identifies each caller and does the operations that the grants of the caller allow. It runs as root,
+  because the operations need Docker and APT.
+- **Client library:** the typed client of each method of the protocol, blocking and with asyncio. It has no
+  dependencies. The wheel `gustaw-hostops-client` holds it. A verified fake for the tests of a client is in it.
+- **Grants files:** `hostops-grants.yaml` and `hostops-grants.override.yaml` in the deploy folder of each client.
+  See section 8.1.
 
 ## 5. Components (C4 level 3)
 
-### 5.1 Shared components
-
-Both daemons use these components. Each daemon has its own copy in its process.
-
-```mermaid
-flowchart TD
-    subgraph D[vaultkeeper or hostops]
-        SS[Socket server] --> PI[Peer identification]
-        SS --> GL[Grants loader]
-        SS --> OP[Operation handlers<br/><i>see 5.2 and 5.3</i>]
-        OP --> AU[Audit log]
-    end
-    PI -->|inspect, Engine API| E[Docker Engine]
-    PI -->|reads| P[(/proc/pid/cgroup)]
-    GL -->|reads| G[(Grants files)]
-    GL -->|lists mounts, Engine API| E
-```
-
-- **Socket server:** accepts connections on the socket that the socket unit of the daemon makes. It reads one JSON request for each line and gives each request to the operation handler. It identifies the caller once for each connection. Its limits:
-  - A request line has a maximum of `REQUEST_SIZE_MAX` (64 KiB). A longer line gets `invalid-request`, then the connection closes.
-  - A request line must be complete in `CONNECTION_IDLE_TIMEOUT_S` (60 s) from its start. Else the connection closes. A time limit for each read is not sufficient: a client can send one byte in each interval.
-  - A daemon serves a maximum of `CONNECTIONS_MAX` (64) connections at the same time. It closes each other connection at once.
-  - One caller container has a maximum of `CALLER_CONNECTIONS_MAX` (16) connections at the same time. The daemon refuses the requests of each other connection and writes the caller into the audit line.
-  - A line that is not a JSON object with a text `op` gets `invalid-request`. The connection stays open.
-- **Peer identification:** finds the identity of the caller of a connection. See flow 7.1.
-- **Grants loader:** finds, checks and reads the grants files of a caller. See flow 7.2.
-- **Audit log:** writes one line for each request to stdout. systemd gives stdout of the unit to journald. See section 8.4.
-
-### 5.2 vaultkeeper
-
-```mermaid
-flowchart TD
-    subgraph K[vaultkeeper]
-        CH[Credential handler] --> VR[Vault reader]
-    end
-    VR -->|Store, systemd-creds provider| CS[credstore]
-    CS -->|reads| V[(Vault clones)]
-    CS -->|reads| R[(/run/credentials of the unit)]
-```
-
-- **Credential handler:** checks the request against the grants of the caller and returns the credential. See flow 7.3.
-- **Vault reader:** holds one `credstore` `Store` for each configured vault. It opens each `Store` at the start, with the `systemd-creds` provider and the recipient of `vaultkeeper`. It turns off the `credstore` access log.
-  - It reads each vault at `/run/gustaw-vaultkeeper/vaults/<vault name>`, the read-only bind mount of the unit.
-  - It makes a new `Store` when the modification time, the size or the inode of `vault.json` changes. Thus a `git pull` and a rotation of the master key take effect at the next request.
-  - A vault that does not open at the start does not stop the daemon. The reader tries again at each request for it, e.g. after the approval of the enrolment.
-
-### 5.3 hostops
+### 5.1 hostops
 
 ```mermaid
 flowchart TD
     subgraph H[hostops]
-        DI[Operation dispatcher] --> CR[Container runner]
-        DI --> IE[Image exporter]
-        DI --> HJ[Host job runner]
-        DI --> EW[Event watcher]
-        DI --> CC[Container control]
+        RS[RPC server<br/><i>peercred-rpc</i>] --> ME[Methods]
+        ME --> CR[Container runner]
+        CR --> IE[Image exporter]
+        ME --> HJ[Host job runner]
+        ME --> EW[Event watcher]
+        ME --> CC[Container control]
+        ME --> PG[Path guard<br/><i>peercred-rpc</i>]
+        CR --> PG
     end
-    CR -->|create, start, logs, Engine API| E[Docker Engine]
+    RS -->|inspect, events, Engine API| E[Docker Engine]
+    RS -->|reads| G[(Grants files)]
+    CR -->|create, start, attach, Engine API| E
     IE -->|export image, Engine API| E
     EW -->|events, Engine API| E
     CC -->|start, stop, restart, copy file, Engine API| E
+    PG -->|mounts of the containers| RS
     HJ -->|transient units, systemd-run| Y[systemd]
 ```
 
-- **Operation dispatcher:** finds the handler of the operation and checks the request against the grant entries of the operation. See flow 7.2.
-- **Container runner:** creates the containers of `run-container`. It applies the fixed constraints of section 6.1.3. It pulls a missing image of a granted repository. See flow 7.4.
-  At the start of `hostops`, it removes each container with the label `gustaw.hostops.caller`: the containers of a former run.
-- **Image exporter:** exports an image to a tar file of mode `0444` for a mount source `image:<id>`. It deletes the file when the container stops.
-  - The file is in the state folder of the unit, `/var/lib/gustaw-hostops/exports/`, because the Docker Engine must see it. A private `/tmp` of the unit is not visible to the Docker Engine.
-  - It exports each image once for each request, by its full image ID. Two mount sources with different prefixes of one ID get the same file.
+- **RPC server:** the server of `peercred-rpc`. It accepts the connections on the socket of the socket unit,
+  identifies each caller, reads the grants of the caller, writes the audit lines and gives each request to its
+  method. Its configuration comes from the configuration file: see section 8.3. It refuses each caller container
+  with the label `gustaw.hostops.caller`. See flow 7.1.
+- **Methods:** one JSON-RPC method for each operation. A method reads its parameters and checks them against one
+  grant entry. Then it gives the request to its component.
+- **Container runner:** creates the containers of `containers.run`. It applies the fixed constraints of section
+  6.1. It pulls a missing image of a granted repository. See flow 7.2. At the start of `hostops`, it removes each
+  container with the label `gustaw.hostops.caller`: the containers of a former run.
+- **Image exporter:** exports an image to a tar file of mode `0444` for a mount source `image:<id>`. It deletes
+  the file when the container stops.
+  - The file is in the state folder of the unit, `/var/lib/gustaw-hostops/exports/`, because the Docker Engine
+    must see it. A private `/tmp` of the unit is not visible to the Docker Engine.
+  - It exports each image once for each request, by its full image ID. Two mount sources with different prefixes
+    of one ID get the same file.
   - At the start of `hostops`, it deletes each tar file of a former run.
-- **Host job runner:** runs the slow operations in transient systemd units: `update-compose-services`, `run-deploy-script`, `upgrade-packages` and `autoremove-packages`.
-  - It starts each job with `systemd-run --wait --pipe --collect` and stdin from `/dev/null`. The unit stops after `JOB_TIMEOUT_S` (3600 s).
-  - It keeps the last `JOB_OUTPUT_MAX` (1 MiB) of stdout and stderr together. See section 8.2 for the response.
-- **Event watcher:** sends the Docker events of the granted containers to a caller of `watch-containers`. It removes the command line from each `exec` event. See section 6.1.3.
-- **Container control:** starts, stops and restarts a granted container. A stop and a restart wait `STOP_TIMEOUT_S` (10 s) before Docker kills the container. It reads a granted file from a container.
+- **Host job runner:** runs the slow operations in transient systemd units: `compose.update_services`,
+  `deploy.run_script`, `packages.upgrade` and `packages.autoremove`.
+  - It starts each job with `systemd-run --wait --pipe --collect` and stdin from `/dev/null`. The unit stops after
+    `JOB_TIMEOUT_S` (3600 s).
+  - It keeps the last `JOB_OUTPUT_MAX` (1 MiB) of stdout and stderr together.
+- **Event watcher:** sends the Docker events of a granted container to a caller of `containers.watch`. It removes
+  the command line from each `exec` event. See "Events" in section 6.1.
+- **Container control:** starts, stops and restarts a granted container. A stop and a restart wait
+  `STOP_TIMEOUT_S` (10 s) before Docker kills the container. It reads a granted file from a container.
+- **Path guard:** the path guard of `peercred-rpc` in the context of each request. It checks each host path that
+  `hostops` reads, runs or gives to a container: no link, the file type, the owner, no write access for other
+  users, and no writable mount of a container, also of a stopped one. With the option "parents", it also checks
+  each parent folder up to `/`: no link, no write access for other users, and the owner root or the expected
+  owner. It uses the mount list of the RPC server; the check of a `containers.run` mount source reads a new
+  list from the Docker Engine. `hostops` has no other implementation of these checks.
+
+### 5.2 Client library
+
+- **Client:** the interfaces `HostOps` (blocking) and `AsyncHostOps` (asyncio), with one method for each method of
+  the protocol. The presets `hostops_client()` and `async_hostops_client()` give a client on a socket path.
+  - Each call opens its own connection and sends one request.
+  - A stream method gives a stream object: an iterator of the notifications, then the exit code of
+    `containers.run`. A close of the stream closes the connection.
+  - Each error is a `HostOpsError`. The error class gives the JSON-RPC error code, a transport error or a
+    protocol error.
+  - The client has time limits for the connection, the request methods, the jobs and the runs.
+- **Fake:** `gustaw_hostops_client.fake`: a fake client on an in-memory host state. It checks the parameters as
+  the daemon does. The contract tests run the same tests against the fake and against the real client with
+  `hostops`.
 
 ## 6. Interfaces
 
 ### 6.1 Container interfaces
 
-#### 6.1.1 Common behaviour
+The protocol document [hostops.openrpc.json](../hostops.openrpc.json) defines each method, its parameters, its
+result and its errors. This section adds the behaviour of `hostops` that the document leaves open.
 
-These rules apply to each operation of both daemons:
+These rules apply to each method:
 
 - Identify the caller with flow 7.1. Refuse each caller that is not a container of a compose project.
-- Read the grants of the caller with flow 7.2.
-- Allow a request only if one single grant entry of the operation covers all its power arguments. Entries never combine.
+- Read the grants of the caller with flow 7.1. The grant of a method has the name of the method.
+- Allow a request only if one single grant entry of the method covers all its power arguments. Entries never
+  combine.
 - Free arguments are not in the grants. A client can change them without a grant change.
 - Write one audit line for each request. See section 8.4.
-- Answer each request with one JSON object on one line. A stream operation sends more lines. See section 8.2.
-- Give each refusal the same error, `not-granted`: an unknown caller, a tampered grants file, a missing grant and an unknown system. Write the reason of the refusal only into the audit line.
-- Give `invalid-request` to a request with an unknown field, a field of a wrong type or an unknown operation. `run-container` ignores the field `labels`.
-- Give `failed` to a granted request that the daemon cannot do, e.g. a Docker error.
+- Give each refusal the same error, `-32001`: an unknown caller, a tampered grants file and a missing grant. Write
+  the reason of the refusal only into the audit line.
+- Give `-32602` to a request with an unknown parameter, or a parameter of a wrong type or value. Check the
+  parameters before the grants.
+- Give `-32002` to a granted request that the daemon cannot do, e.g. a Docker error.
 
-#### 6.1.2 vaultkeeper
-
-| Container | Operation | Description |
+| Container | Method | Description |
 | --- | --- | --- |
-| vaultkeeper | `get` | Return the credential of one system of one vault. Power arguments: `vault` and `system`. The grant entry must give the pair (vault, system). The response has the URL, the authority information and the secrets of the system. A system that does not exist and a system that is not granted give the same error, `not-granted`. A granted vault that does not open gives `failed`. |
+| hostops | `containers.list` | Return the containers of the host, also the stopped ones. Remove `Env` at each depth. The grant `{}` allows the method. |
+| hostops | `images.list` | Return the images of the host. Remove `Env` at each depth. The grant `{}` allows the method. |
+| hostops | `containers.watch` | Send the Docker events of the requested container until the client closes the connection. The grant entry gives one container name. Write the audit line before the first event. Remove the command line from each `exec` event: see "Events" below. Give `-32002` if the Docker events stop while the client is connected. |
+| hostops | `containers.control` | Start, stop or restart a container. The grant entry gives the container name. The name must be the exact container name, not an ID prefix. A container that does not exist gives `-32002`. |
+| hostops | `containers.run` | Create and start a container, send its stdout and stderr, then give its exit code. See flow 7.2. |
+| hostops | `containers.read_file` | Return the content of one file in a container, up to `READ_FILE_SIZE_MAX` (1 MiB). The grant entry gives a (container, path) pair. The path must be absolute and normalized. Refuse a path that is not a regular file, e.g. a link. |
+| hostops | `compose.update_services` | Pull the images of the services of a compose project and recreate the services from the compose files of the project. The grant entry gives a project, or `*` for all projects. Run two transient units: `docker compose pull`, then `docker compose up --detach --no-deps` if the pull succeeds. The option `--no-deps` keeps the other services of the project as they are. See "Compose projects" below. |
+| hostops | `deploy.run_script` | Run `<folder>/deploy.sh` of a deploy folder. The grant entry gives the folder. Start the script as root in a transient unit. The script runs itself again as the owner of the folder (the `deploy.sh` template of the docker-deployment rule). See "Deploy scripts" below. |
+| hostops | `packages.upgrade` | Run `apt-get update`, then `apt-get install --only-upgrade -y` for the requested packages, in one transient unit. Run the install only if the update succeeds. Use the apt options of "Package jobs" below. The grant `{}` allows the method. Give the exit code, the output and `reboot_required`. |
+| hostops | `packages.autoremove` | Run `apt-get autoremove --purge -y` in a transient unit. It removes each package that apt marks as removable, e.g. old kernels. Use the apt options of "Package jobs" below. The grant `{}` allows the method. Give the exit code, the output and `reboot_required`. |
 
-`vaultkeeper` has no list operation and no write operation.
+#### Fixed constraints of containers.run
 
-#### 6.1.3 hostops
-
-| Container | Operation | Description |
-| --- | --- | --- |
-| hostops | `list-containers` | Return the containers of the host. Remove `Env` from each container. The grant entry allows the operation. |
-| hostops | `list-images` | Return the images of the host. Remove `Env` from each image. The grant entry allows the operation. |
-| hostops | `watch-containers` | Send the Docker events of the requested container until the caller closes the connection. Power argument: the container. The grant entry gives one container name. Thus a request gives exactly one container in `containers`. Remove the command line from each `exec` event: see "Events" below. |
-| hostops | `control-container` | Start, stop or restart a container. Power argument: the container. Free argument: the action. The grant entry gives the container names. The name must be the exact container name, not an ID prefix. |
-| hostops | `run-container` | Create and start a container, send its stdout and stderr, then its exit code. See flow 7.4. Power arguments: `image`, `user`, `network`, `mounts` (source and mode), `timeout_s`. Free arguments: `args`, `env`, `tmpfs` and the mount targets. |
-| hostops | `read-container-file` | Return the content of one file in a container, up to `READ_FILE_SIZE_MAX` (1 MiB). Power arguments: the container and the path. The grant entry gives (container, path) pairs. The path must be absolute and normalized. Refuse a path that is not a regular file, e.g. a link. |
-| hostops | `update-compose-services` | Pull the images of the services of a compose project and recreate the services from the compose files of the project. Power argument: the project. Free argument: the services. The grant entry gives a project, or `*` for all projects. Run two transient units: `docker compose pull`, then `docker compose up --detach --no-deps` if the pull succeeds. The option `--no-deps` keeps the other services of the project as they are. See "Compose projects" below. |
-| hostops | `run-deploy-script` | Run `<folder>/deploy.sh` of a deploy folder. Power argument: the folder. The grant entry gives the folders. Start the script as root in a transient unit. The script runs itself again as the owner of the folder (the `deploy.sh` template of the docker-deployment rule). See "Deploy scripts" below for the refusals. |
-| hostops | `upgrade-packages` | Run `apt-get update`, then `apt-get install --only-upgrade -y` for the requested packages, in one transient unit. Run the install only if the update succeeds. Use the apt options of "Package jobs" below. Free argument: the package names. Refuse a name that is not a valid Debian package name. The grant entry allows the operation. Give the exit code, the output and `reboot_required`. |
-| hostops | `autoremove-packages` | Run `apt-get autoremove --purge -y` in a transient unit. It removes each package that apt marks as removable, e.g. old kernels. Use the apt options of "Package jobs" below. The operation has no arguments. The grant entry allows the operation. Give the exit code, the output and `reboot_required`. |
-
-The fixed constraints of `run-container` apply to each container that `hostops` creates. No grant can change them:
+The fixed constraints apply to each container that `hostops` creates. No grant and no configuration changes them:
 
 - Make the root filesystem read-only.
 - Drop all capabilities. Set `no-new-privileges`.
-- Do not use `--privileged`, devices, or the host PID, IPC, UTS or network namespace. Use a private IPC and cgroup namespace.
-- Refuse the network `host` and each network `container:<name>`. A request without a network gets the network `none`.
-- Never run as root. Refuse UID 0 and GID 0, also from a grant entry. The default user is the UID and the GID of the caller. The container always gets an explicit `<uid>:<gid>`.
+- Do not use `--privileged`, devices, or the host PID, IPC, UTS or network namespace. Use a private IPC and cgroup
+  namespace.
+- Refuse the network `host` and each network `container:<name>`. A request without a network gets the network
+  `none`.
+- Never run as root. Refuse UID 0 and GID 0, also from a grant entry. The default user is the UID and the GID of
+  the caller. The container always gets an explicit `<uid>:<gid>`.
 - Make each bind mount non-recursive. Mount each `image:` source read-only.
 - Mount each `tmpfs` path with the options `rw,nosuid,nodev`.
 - Use the entrypoint of the image.
-- Set the labels only in `hostops`. Ignore labels in the request. Set the label `gustaw.hostops.caller` to the identity of the caller. Use it to count the containers of a caller and to remove the containers after a restart of `hostops`.
+- Set the labels only in `hostops`. Set the label `gustaw.hostops.caller` to `<service>@<deploy folder>` of the
+  caller. Use it to count the containers of a caller and to remove the containers after a restart of `hostops`.
 - Limit the memory to `RUN_MEMORY_MAX` (2 GiB) without swap. Limit the CPUs to `RUN_CPUS_MAX` (2 CPUs).
 - Limit the process count to `RUN_PIDS_MAX` (256).
-- Limit the containers of a caller to `RUN_CONCURRENT_MAX` (1). The Docker Engine counts them: each container with the label `gustaw.hostops.caller=<identity>` that did not stop. A lock for each caller keeps two requests of one caller from both passing the count.
+- Limit the containers of a caller to `RUN_CONCURRENT_MAX` (1). The Docker Engine counts them: each container
+  with the label `gustaw.hostops.caller=<caller>` that did not stop. A lock for each caller keeps two requests of
+  one caller from both passing the count.
 - Use the log driver `none`. The output goes to the caller only through the attach to the container.
 - Copy no proxy configuration of the Docker client of root into the container.
-- Stop the container after `timeout_s`. The default is `RUN_TIMEOUT_DEFAULT` (900 s). Stop it also when the caller closes the connection.
+- Stop the container after `timeout_s`. The default is `RUN_TIMEOUT_DEFAULT` (900 s). Stop it also when the
+  caller closes the connection.
 - Remove the container and its anonymous volumes after the run.
-- Refuse a host mount source in `/run`. Do this check after the grant check. Use the real path of the source: follow each link, e.g. `/var/run` becomes `/run`. Refuse the real path `/run` and each real path that starts with `/run/`.
-- Refuse the host mount source `/` if `root_bind_unsafe` is true. `hostops` sets `root_bind_unsafe` once at its start, and logs a warning:
+- Refuse a host mount source in `/run`. Do this check after the grant check. Use the real path of the source:
+  follow each link, e.g. `/var/run` becomes `/run`. Refuse the real path `/run` and each real path in `/run/`.
+- Refuse the host mount source `/` if `root_bind_unsafe` is true. `hostops` sets `root_bind_unsafe` one time at
+  its start, and logs a warning:
   - if `/` and `/run` have the same device ID, i.e. `/run` is not a separate mount;
   - if the real path of the Docker socket or of the containerd socket is not in `/run`.
-  A non-recursive bind of `/` does not show the separate mounts below it. Thus it does not show the sockets and `/run/gustaw` in the tmpfs `/run`.
-- Refuse a host mount source if a container can write it, or a parent of it, through a mount. Use the mount check of flow 7.2. Such a container can put a link in place of the source after the check, before Docker resolves the source. Do the check, the creation and the start under one lock of `hostops`.
 
-A container that `hostops` creates has the label `gustaw.hostops.caller`. Thus it cannot call `hostops` or `vaultkeeper` (flow 7.1).
+  A non-recursive bind of `/` does not show the separate mounts below it. Thus it does not show the sockets and
+  `/run/gustaw` in the tmpfs `/run`.
+- Check each host mount source with the path guard. Refuse a source that is a link, that is not a file or a
+  folder, or that a user other than its owner can write. Refuse it if a container can write it, or a parent of
+  it, through a mount. Such a container can put a link in place of the source after the check, before Docker
+  resolves the source. A missing source is no refusal: the Docker Engine refuses it. The check reads the
+  mounts from the Docker Engine, not from the cache of the server. Do the check, the creation and the start under
+  one lock of `hostops`.
 
-Read each `run-container` grant entry as "can run any code with this image, user, network and mounts". A client can pass any arguments to the image.
+A container that `hostops` creates has the label `gustaw.hostops.caller`. Thus it cannot call `hostops` (flow 7.1).
 
-##### Events
+Read each `containers.run` grant entry as "can run any code with this image, user, network and mounts". A client
+can give any arguments to the image.
 
-Docker writes the command line of `docker exec` into the action of each `exec` event, e.g. `exec_start: <command>`. A command line can contain a secret. Thus `watch-containers` changes each `exec` event:
+#### Events
+
+Docker writes the command line of `docker exec` into the action of each `exec` event, e.g.
+`exec_start: <command>`. A command line can contain a secret. Thus `containers.watch` changes each `exec` event:
 
 - Keep only the part of the action before the `:`, e.g. `exec_start`. Do the same for the old field `status`.
-- Keep only the attributes `name`, `image`, `execID` and `exitCode`. Remove each attribute value that contains the command line.
+- Keep only the attributes `name`, `image`, `execID` and `exitCode`. Remove each attribute value that contains the
+  command line.
 
-##### Package jobs
+#### Package jobs
 
-`upgrade-packages` and `autoremove-packages` run apt with these options:
+`packages.upgrade` and `packages.autoremove` run apt with these options:
 
 - the environment `DEBIAN_FRONTEND=noninteractive`;
-- the environment `NEEDRESTART_MODE=l` and `NEEDRESTART_SUSPEND=1`: `needrestart` only lists the services to restart, and does not run during the job;
-- the apt option `-o DPkg::Lock::Timeout=<APT_LOCK_TIMEOUT_S>`: wait `APT_LOCK_TIMEOUT_S` (900 s) for a lock of apt or `dpkg`, e.g. of `unattended-upgrades`. `apt-get update` gets this option too;
+- the environment `NEEDRESTART_MODE=l` and `NEEDRESTART_SUSPEND=1`: `needrestart` only lists the services to
+  restart, and does not run during the job;
+- the apt option `-o DPkg::Lock::Timeout=<APT_LOCK_TIMEOUT_S>`: wait `APT_LOCK_TIMEOUT_S` (900 s) for a lock of apt
+  or `dpkg`, e.g. of `unattended-upgrades`. `apt-get update` gets this option too;
 - the `dpkg` options `--force-confdef` and `--force-confold`: keep a changed configuration file of the host.
 
-The package names of `upgrade-packages` are arguments of the command, not shell text.
+The package names of `packages.upgrade` are arguments of the command, not shell text.
 
-After the unit stops, `reboot_required` is `true` if the file `/run/reboot-required` exists on the host. apt writes this file when an installed package needs a reboot. The operation never reboots the host.
+After the unit stops, `reboot_required` is `true` if the file `/run/reboot-required` exists on the host. apt
+writes this file when an installed package needs a reboot. The method never reboots the host.
 
-##### Compose projects
+#### Compose projects
 
-`update-compose-services` finds the folder and the compose files of a project in the labels of its containers. It ignores each container with the label `gustaw.hostops.caller`: the image of such a container can give compose labels. The containers of the project must agree on the folder and the files.
+`compose.update_services` finds the folder and the compose files of a project in the labels of its containers.
+It ignores each container with the label `gustaw.hostops.caller`: the image of such a container can give compose
+labels. The containers of the project must agree on the folder and the files.
 
-The operation refuses the request in these cases:
+The method refuses the request in these cases:
 
-- The checks of flow 7.2 fail for the project folder: owner, write bits, link, writable container mounts. The mount check covers the compose files too.
-- A compose file fails one of these checks:
-  - It is a regular file, not a link.
-  - Its owner is the owner of the folder.
-  - No other user can write it.
-- A compose file has `include`, or a service with `extends` of another file. `hostops` does not check the files that they name.
-- An env file fails the checks of a compose file. The env files are the `.env` of the folder and each `env_file` of a service.
-- A container has a writable mount of an env file or of a parent of it.
-- An existing parent folder of an env file fails one of these checks:
-  - Its owner is root or the owner of the project folder.
-  - No other user can write it.
-- A variable of an `env_file` path cannot be resolved from the `.env` of the folder. A literal `$` in the path is refused too.
+- The path guard refuses the project folder: a link, write access for other users, or a writable container mount.
+- The path guard refuses a compose file, with its parents: see "Deploy scripts" below for the checks.
+- A compose file has `include`, or a service with `extends` of another file. `hostops` does not check the files
+  that they name.
+- The path guard refuses an env file, with its parents, as a compose file. The env files are the `.env` of the
+  folder and each `env_file` of a service. For a missing env file, the guard checks the deepest existing parent
+  folder, with the owner of the project folder.
+- A variable of an `env_file` path cannot be resolved from the `.env` of the folder. A literal `$` in the path is
+  refused too.
 
-A missing env file is no refusal. A relative `env_file` path is relative to the project folder. Also check the path relative to the folder of its compose file, if that file exists. A compose file or an env file has a maximum of `COMPOSE_FILE_SIZE_MAX` (1 MiB).
+A missing env file is no refusal. A relative `env_file` path is relative to the project folder. Also check the
+path relative to the folder of its compose file, if that file exists. A compose file or an env file has a maximum
+of `COMPOSE_FILE_SIZE_MAX` (1 MiB).
 
-##### Deploy scripts
+#### Deploy scripts
 
-`run-deploy-script` refuses the request in these cases:
+`deploy.run_script` refuses the request in these cases:
 
-- The checks of flow 7.2 fail for the folder: owner, write bits, link, writable container mounts. The mount check covers `deploy.sh` too.
-- `deploy.sh` fails one of these checks:
-  - It is a regular file, not a link.
-  - Its owner is the owner of the folder.
-  - No other user can write it.
-  - Its owner can execute it.
-- A parent folder of the folder fails one of these checks:
-  - Its owner is root or the owner of the folder.
-  - No other user can write it.
+The script runs as root. Thus the method checks the folder and `deploy.sh` with the path guard and its option
+"parents". It refuses the request in these cases:
+
+- The folder or `deploy.sh` is a link, or `deploy.sh` is not a regular file.
+- `deploy.sh` has an owner other than the owner of the folder.
+- A user other than its owner can write the folder, `deploy.sh` or a parent folder.
+- A parent folder is a link, or its owner is not root and not the owner of the folder.
+- A container has a writable mount of the folder, of `deploy.sh` or of a parent of them.
+- The owner of `deploy.sh` cannot execute it.
 
 ### 6.2 Component interfaces
 
 | Component | Interface | Used by |
 | --- | --- | --- |
-| Socket server | Accept a connection, read a request, send the response | systemd socket |
-| Peer identification | Give the identity (deploy folder, service, container ID) of the peer of a connection, or a refusal | Socket server |
-| Grants loader | Give the grant entries of an identity for one daemon, or a refusal | Socket server |
-| Audit log | Write one audit line | Operation handlers |
-| Credential handler | Do a `get` request | Socket server |
-| Vault reader | Give the credential of (vault, system) | Credential handler |
-| Operation dispatcher | Check a `hostops` request against the grant entries and give it to its handler | Socket server |
-| Container runner | Run a checked `run-container` request | Operation dispatcher |
+| RPC server | Accept a connection, identify the caller, read the grants, give each request to its method, write the audit line | systemd socket |
+| Methods | Check the parameters and one grant entry, do the request, give the result | RPC server |
+| Container runner | Run a checked `containers.run` request and send its output | Methods |
 | Image exporter | Give a read-only tar file of an image, and delete it | Container runner |
-| Host job runner | Run a command in a transient systemd unit and give its output and exit code | Operation dispatcher |
-| Event watcher | Send the events of a set of containers | Operation dispatcher |
-| Container control | Start, stop or restart a container. Read a file from a container | Operation dispatcher |
+| Host job runner | Run a command in a transient systemd unit and give its output and exit code | Methods |
+| Event watcher | Send the events of one container | Methods |
+| Container control | Start, stop or restart a container. Read a file from a container | Methods |
+| Path guard (`peercred-rpc`) | Check a host path and, as an option, its parents. Give the owner of the path | Methods, container runner |
+| Client | One call for each method of the protocol, blocking or with asyncio | Client services |
 
 ## 7. Key flows
 
-### 7.1 Caller identification
+### 7.1 Caller identification and grants
 
-```mermaid
-sequenceDiagram
-    participant C as Caller process
-    participant S as Socket server
-    participant P as Peer identification
-    participant K as Kernel
-    participant E as Docker Engine
-    C->>S: connect
-    S->>P: identify connection
-    P->>K: SO_PEERCRED, SO_PEERPIDFD
-    K-->>P: PID, UID, pidfd
-    P->>K: read /proc/PID/cgroup
-    P->>K: check pidfd
-    P->>E: inspect container ID (on a cache miss)
-    E-->>P: state, rootfs mode, user, security options, labels
-    P-->>S: identity or refusal
-```
+`peercred-rpc` identifies the caller of each connection and reads its grants. Its README describes the steps.
+`hostops` gives it these values:
 
-1. Get the PID, the UID, the GID and a pidfd of the peer from the kernel. Refuse a peer with the UID 0 or the GID 0.
-2. Read `/proc/<pid>/cgroup`. The line must be `0::/system.slice/docker-<64 hex>.scope`. Refuse each other caller, also a host process.
-3. Check the pidfd again. If the process stopped, refuse the request. This prevents PID reuse during step 2.
-4. Find the container in the cache. If it is not there, inspect it. Refuse the container in these cases:
-   - It does not run, or its rootfs is writable.
-   - It runs as root: its `Config.User` is empty, or its user or its group is `0` or `root`. Its `HostConfig.GroupAdd` contains `0` or `root`.
-   - It has neither `no-new-privileges` in `HostConfig.SecurityOpt` nor `ALL` in `HostConfig.CapDrop`. Each form that Docker reads as true counts, e.g. `no-new-privileges`, `no-new-privileges:true` and `no-new-privileges=true`.
-   - It has the label `gustaw.hostops.caller`: `hostops` created it.
-5. Read the labels `com.docker.compose.project.working_dir` and `com.docker.compose.service`. The identity is the pair (deploy folder, service). Refuse a container without these labels, or with a folder that is not absolute.
-6. Keep the identity in the cache until the container stops. Docker labels do not change during the life of a container. Use the cache only while the stream of the Docker events is open. If the stream stops, open it again after `EVENTS_RETRY_S` (5 s).
-7. Close the pidfd after each result, also after a refusal.
+- The daemon name `hostops`: the grants files are `hostops-grants.yaml` and `hostops-grants.override.yaml`.
+- The refused label `gustaw.hostops.caller`: a container that `hostops` created cannot call `hostops`.
+- The deploy root and the pattern of the grants folder from the configuration file. The default pattern is the
+  compose working folder of the caller.
+- A method with the grant form "flag" for `containers.list`, `images.list`, `packages.upgrade` and
+  `packages.autoremove`. Each other method has a list of entries. `hostops` checks each entry when the server
+  reads the grants file. An entry that is not valid makes the complete file not valid.
 
-A process that `docker exec` starts in a container gets the identity of that container. Thus a caller needs `no-new-privileges` or no capabilities: a process that gets root in the container is refused in step 1.
+A process that `docker exec` starts in a container gets the identity of that container. Thus a caller needs
+`no-new-privileges` or no capabilities: a process that gets root in the container is refused.
 
-### 7.2 Grant lookup and check
-
-1. Find the grants files of the daemon in the deploy folder of the identity:
-   `hostops-grants.yaml` and `hostops-grants.override.yaml`, or `vaultkeeper-grants.yaml` and `vaultkeeper-grants.override.yaml`.
-   A missing grants file gives no grants.
-2. Refuse the request if the deploy folder is a link or is not a folder. Refuse it if another user can write it.
-3. Refuse the request if a grants file:
-   - is a link or is not a regular file;
-   - has an owner other than the owner of the deploy folder;
-   - is writable by a user other than its owner;
-   - is larger than `GRANTS_FILE_SIZE_MAX` (1 MiB), or is not valid.
-4. Refuse the request if a container has a writable mount of a grants file, of the deploy folder or of a parent of the deploy folder.
-   - Check the mounts of all containers, also of the stopped containers: a stopped container can start again.
-   - Check the paths as given and with each link resolved.
-   - A mount with an unknown mode counts as writable.
-   - Keep the mount list in a cache. Each container event clears it.
-5. Add the entries of the override file to the entries of the base file.
-6. Find one entry of the operation that covers each power argument of the request. If there is no such entry, refuse the request.
-
-A changed grants file takes effect at the next request.
-
-"Writable by a user other than the owner" means one of these:
-
-- The write bit for others is set.
-- The write bit for the group is set, and another user is in the group.
-
-A user is in the group as a member or with it as primary group. Thus a private group of the owner, e.g. with the umask `0002`, is no refusal. An unknown group counts as a group with other users.
-
-The checks use the mode bits only. See section 11 for POSIX ACLs.
-
-### 7.3 vaultkeeper get
-
-```mermaid
-sequenceDiagram
-    participant C as secrets_proxy in the container
-    participant V as vaultkeeper
-    participant R as Vault reader
-    C->>V: {"op": "get", "vault": "...", "system": "..."}
-    V->>V: identify caller (7.1), read grants (7.2)
-    alt (vault, system) is granted
-        V->>R: get credential
-        R-->>V: credential
-        V-->>C: credential
-    else not granted or not known
-        V-->>C: error "not-granted"
-    else granted, but the vault does not open
-        V-->>C: error "failed"
-    end
-    V->>V: write audit line
-```
-
-### 7.4 run-container
+### 7.2 containers.run
 
 ```mermaid
 sequenceDiagram
     participant C as Client container
     participant H as hostops
     participant E as Docker Engine
-    C->>H: run-container request
-    H->>H: identify caller (7.1), check one grant entry (7.2)
+    C->>H: containers.run request
+    H->>H: identify caller, read grants (7.1), check one grant entry
     H->>E: pull image (if missing)
     H->>E: export image for each image: mount source
     H->>E: create container with the fixed constraints
     H->>E: start container
     E-->>H: stdout, stderr
-    H-->>C: stdout, stderr
+    H-->>C: stream.data notifications
     E-->>H: exit code
-    H-->>C: exit code
+    H-->>C: response with exit_code
     H->>E: remove container, delete tar files
 ```
 
-Before the match, apply the fixed constraints of section 6.1.3 that the request shows: the network and the user. After the match, check the host mount sources against `/run` (section 6.1.3).
+Before the match, apply the fixed constraints of section 6.1 that the request shows: the network and the user.
+After the match, check the host mount sources against `/run` (section 6.1).
 
 The grant entry matches the request when all these are true:
 
-- The repository of `image` is exactly the repository of the entry. Each tag and each digest of it is allowed. A longer repository name with the same start is another repository.
+- The repository of `image` is exactly the repository of the entry. Each tag and each digest of it is allowed. A
+  longer repository name with the same start is another repository.
 - `user` matches:
-  - no `user`, or the UID of the caller with no GID or the GID of the caller: the container gets the UID and the GID of the caller;
+  - no `user`, or the UID and the GID of the caller: the container gets the UID and the GID of the caller;
   - else exactly the `user` of the entry: the container gets that UID, and the GID of the entry or of the caller.
 - `network` is in the networks of the entry.
-- Each mount source is a source of the entry. A sub-folder of a source is another source. The mode is the mode of the entry, or read-only under a read-write entry.
-- A mount source `image:<id>` needs a source `image:*` in the entry, and the mode `ro`. `<id>` is an image ID or a prefix of it with at least 12 hex digits. It must be an existing image.
+- Each mount source is a source of the entry. A sub-folder of a source is another source. The mode is the mode of
+  the entry, or read-only under a read-write entry.
+- A mount source `image:<id>` needs a source `image:*` in the entry, and the mode `ro`. `<id>` is an image ID or a
+  prefix of it with at least 12 hex digits. It must be an existing image.
 - `timeout_s` is not more than the `max_timeout_s` of the entry.
 
-The first matching entry gives the user. Then the container runner pulls a missing image and exports the image mounts. Then it does these steps under its locks:
+The first matching entry gives the user. Then the container runner pulls a missing image and exports the image
+mounts. Then it does these steps under its locks:
 
 1. Count the containers of the caller.
-2. Do the mount check of the sources.
+2. Check the host mount sources with the path guard.
 3. Create the container, attach to it and start it.
-
-### 7.5 Installation and enrolment
-
-1. The deployer runs `sudo ./install.sh --config <deployment project>/config/vaultkeeper.yaml` from the project.
-   `install.sh` stops if it does not run through `sudo`: `SUDO_USER` is the deployer.
-2. `install.sh` checks `systemd-analyze has-tpm2`. If the result is not complete, it stops and gives the package to install. It installs no package.
-   It also stops if `systemd-creds`, `visudo`, `python3`, the Python venv module or `docker` is missing.
-3. `install.sh` copies the code into the root-owned folder `/opt/gustaw_vaultkeeper/` and makes its venv there.
-   It copies the auth tool of maya-agent-kit to `/opt/gustaw_vaultkeeper/maya/tools/auth/src/`. The submodule lookup finds it through the first line `./maya` of `dependencies.txt`.
-4. `install.sh` checks the configuration source and each vault clone in it. If the check fails, it stops before a change in `/etc`.
-5. `install.sh` makes the system user `gustaw` and its group, if they do not exist:
-   - with a home folder of mode `0750`, a locked password, and no `docker`, `sudo` or `admin` group. If `gustaw` is in one of these groups, `install.sh` stops and gives the command that removes it;
-   - with the deployer in the group `gustaw`, so that the deployer can read the files of `gustaw`;
-   - with the sudoers drop-in `/etc/sudoers.d/gustaw` and the line `<deployer> ALL=(gustaw) NOPASSWD: ALL`. Check the file with `visudo -c` before it replaces the old file.
-
-   The deployer adds an SSH key for `gustaw` by hand, e.g. for VS Code. The README gives the steps.
-6. `install.sh` copies the configuration to `/etc/gustaw_vaultkeeper/vaultkeeper.yaml`. It checks the copy again before it replaces the old file.
-   It writes a unit drop-in for the vaults of the configuration and for the deploy root. See section 9.2.
-7. `install.sh` installs the systemd units and the folder `/run/gustaw`.
-8. For each configured vault that has no key of `vaultkeeper`, run the enrol command of the vault tool in-process:
-   `enrol <recipient> --provider systemd-creds --vault-home <vault home>`. Do not reimplement the enrolment.
-   1. The command uses the systemd credential `credstore.<recipient>` in `/etc/credstore.encrypted/credstore.<recipient>.cred`.
-      If the file exists, the command decrypts it and uses its key passphrase. Else it makes a random key passphrase and encrypts it
-      with `systemd-creds encrypt --with-key=host+tpm2` and an explicit empty PCR list (`--tpm2-pcrs=`). It never replaces the file.
-   2. The command writes a new clone key, encrypted with the key passphrase. Its provider line is `credstore-provider: systemd-creds`.
-   3. The command writes the enrolment request `recipients/<recipient>.pub` and `.inf`.
-   4. `install.sh` sets mode `0644` on the key file. A root process without capabilities cannot read a file of mode `0600` of the deployer.
-      It gives the new files of root in the vault clone to the owner of the vault clone.
-   5. Do not commit or push in the vault clone. Give the deployer the next steps and the fingerprint.
-
-   The recipient comes from the host: `vaultkeeper-<short host name>`, the same in each vault. Thus one systemd credential serves each vault.
-9. The deployer approves each enrolment from another clone, with the `credentials` skill.
-10. `install.sh` enables and restarts the socket units and the service units.
-
-The configuration of vaultkeeper lists the vaults:
-
-```yaml
-vaults:
-  - name: <vault name>
-    home: <path of the vault clone>
-```
-
-hostops has no configuration file. Its limits are constants in its code.
-
-### 7.6 Migration of a service
-
-Migrate one service at a time:
-
-1. Run the container as `gustaw`. Move its data into the XDG folders of `gustaw`.
-   Set `security_opt: [no-new-privileges:true]` and `read_only: true` in its compose file (flow 7.1).
-2. Set the `vaultkeeper` provider in its `secrets_proxy` configuration: the key `credentials.vaultkeeper` gives the socket path.
-3. Remove the vault mounts and `VAULT_TOOL_DIR` from its compose file.
-4. Mount `/run/gustaw` read-only into the container.
-5. Write its grants files. Deploy the service.
-6. Make sure that the service works.
-7. Unenrol the old clone key of the service from its vault and delete the key file.
 
 ## 8. Data model
 
 ### 8.1 Grants files
 
-Each client has two levels of grants files for each daemon:
+Each client has two levels of grants files:
 
 | File | Place | Content |
 | --- | --- | --- |
-| `<daemon>-grants.yaml` | Client project, beside `compose.yaml` | Grants that do not depend on the host. A host path is an `.env` variable. |
-| `<daemon>-grants.override.yaml` | Deployment project, beside `compose.override.yaml` | Grants that depend on the host. |
+| `hostops-grants.yaml` | Client project, beside `compose.yaml` | Grants that do not depend on the host. A host path is an `.env` variable. |
+| `hostops-grants.override.yaml` | Deployment project, beside `compose.override.yaml` | Grants that depend on the host. |
 
-`prepare.sh` copies both files into the deploy folder and replaces the variables with the values of `.env`.
+`prepare.sh` copies both files into the deploy folder and replaces the variables with the values of `.env`. The
+entries of the override file add to the entries of the base file.
 
-`hostops-grants.yaml`: one key for each operation. The value is a list of entries, or `{}` for an operation without power arguments.
+One key for each method. The value is a list of entries, or `{}` for a method without power arguments:
 
 ```yaml
-run-container:
+containers.run:
   - image: <repository>            # each tag and digest is allowed
     user: <uid>[:<gid>]            # optional; default: the UID of the caller; never 0
     networks: [<network>]
@@ -502,127 +381,62 @@ run-container:
       - {source: <host path>, mode: ro | rw}
       - {source: "image:*", mode: ro}
     max_timeout_s: <seconds>
-list-containers: {}
-list-images: {}
-watch-containers:
+containers.list: {}
+images.list: {}
+containers.watch:
   - {container: <name>}
-control-container:
+containers.control:
   - {container: <name>}
-read-container-file:
+containers.read_file:
   - {container: <name>, path: <path in the container>}
-update-compose-services:
+compose.update_services:
   - {project: <project name> | "*"}
-run-deploy-script:
+deploy.run_script:
   - {folder: <deploy folder>}
-upgrade-packages: {}
-autoremove-packages: {}
-```
-
-`vaultkeeper-grants.yaml`: the system names are only in the override file.
-
-```yaml
-get:
-  - {vault: <vault name>, system: <system name>}
+packages.upgrade: {}
+packages.autoremove: {}
 ```
 
 ### 8.2 Requests and responses
 
-Each request is one JSON object on one line.
+The protocol document [hostops.openrpc.json](../hostops.openrpc.json) gives each request, result, notification
+and error. A stream method sends the notifications `stream.data`, then the response. `containers.watch` has no
+response, except the error `-32002`. The connection closes after a stream method.
 
-```json
-{"op": "get", "vault": "<vault name>", "system": "<system name>"}
-```
+### 8.3 Configuration and files on the target host
 
-```json
-{"op": "run-container",
- "image": "<repository>:<tag>@<digest>",
- "user": "<uid>:<gid>",
- "network": "<network>",
- "env": {"<name>": "<value>"},
- "tmpfs": ["<path>"],
- "mounts": [{"source": "<host path or image:<id>>", "target": "<path>", "mode": "ro"}],
- "args": ["<arg>"],
- "timeout_s": 900}
-```
+The configuration file `/etc/gustaw-hostops/hostops.yaml`:
 
-The other `hostops` requests have the field `op` and the arguments of section 6.1.3:
-
-```json
-{"op": "list-containers"}
-{"op": "watch-containers", "containers": ["<name>"]}
-{"op": "control-container", "container": "<name>", "action": "start | stop | restart"}
-{"op": "read-container-file", "container": "<name>", "path": "<path>"}
-{"op": "update-compose-services", "project": "<project>", "services": ["<service>"]}
-{"op": "run-deploy-script", "folder": "<deploy folder>"}
-{"op": "upgrade-packages", "packages": ["<package>"]}
-{"op": "autoremove-packages"}
-```
-
-A request with another field gets `invalid-request`.
-
-Each response is one JSON object on one line:
-
-```json
-{"ok": true, "result": {}}
-{"ok": false, "error": "not-granted | invalid-request | failed"}
-```
-
-A stream operation (`run-container`, `watch-containers`) sends one frame for each part of the output, then a last line:
-
-```json
-{"stream": "stdout | stderr | event", "data": "<base64>"}
-{"ok": true, "exit_code": 0}
-```
-
-`watch-containers` has no last line: it ends when the caller closes the connection, or with `failed` if the Docker events stop. The connection closes after a stream.
-
-A host job (`update-compose-services`, `run-deploy-script`, `upgrade-packages`, `autoremove-packages`) gives the exit code and the end of the output of its last unit:
-
-```json
-{"ok": true, "result": {"exit_code": 0, "output": "<the last JOB_OUTPUT_MAX bytes of stdout and stderr>"}}
-```
-
-`upgrade-packages` and `autoremove-packages` also give `reboot_required` (see "Package jobs" in section 6.1.3):
-
-```json
-{"ok": true, "result": {"exit_code": 0, "output": "<...>", "reboot_required": false}}
-```
-
-`read-container-file` gives `{"ok": true, "result": {"data": "<base64>"}}`.
-
-### 8.3 Files on the target host
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `deploy_root` | required | The grants folder of each caller must be in this folder. |
+| `grants_folder` | `{deploy_folder}` | The pattern of the grants folder. See the README of `peercred-rpc`. |
+| `socket` | none | A path binds a new socket. Without it, the daemon takes the socket of the socket unit. |
+| `exports` | `/var/lib/gustaw-hostops/exports` | The folder of the image tar files. |
+| `docker_url` | `unix:///run/docker.sock` | The Docker Engine API. |
+| `limits` | see section 12 | The limits of the server. |
 
 | Path | Owner, mode | Content |
 | --- | --- | --- |
-| `/opt/gustaw_vaultkeeper/` | root, not writable by others | Code and venv of both daemons. Readable by all users, so that a host scan covers it. |
-| `/opt/gustaw_vaultkeeper/maya/tools/auth/src/` | root, not writable by others | The auth tool of maya-agent-kit with `credstore`. |
-| `/etc/systemd/system/gustaw-vaultkeeper.service`, `gustaw-hostops.service` | root | The units. |
-| `/etc/systemd/system/gustaw-vaultkeeper.service.d/vaults.conf` | root | The drop-in of `install.sh`: the vault mounts, the key passphrases and the deploy root. |
-| `/etc/gustaw_vaultkeeper/vaultkeeper.yaml` | root | The vault list of vaultkeeper. See flow 7.5. |
-| `/run/gustaw/` | root:gustaw, `0750` | The sockets `vaultkeeper.sock` and `hostops.sock`, mode `0660`, group `gustaw`. The socket units make them. A tmpfiles entry makes the folder. |
-| `/run/gustaw-vaultkeeper/vaults/<vault name>` | in the `vaultkeeper` unit only | The read-only bind mount of each vault clone. |
-| `/var/lib/gustaw-hostops/exports/` | root, `0700` | The image tar files of `run-container`. |
-| `/etc/sudoers.d/gustaw` | root, `0440` | The deployer can run commands as `gustaw`. |
-| `/etc/credstore.encrypted/credstore.<recipient>.cred` | root, `0600` | The key passphrase of the recipient of `vaultkeeper`, encrypted with `host+tpm2`. It opens the clone key of `vaultkeeper` in each vault. |
-| `<vault home>/clone.<recipient>.key` | deployer, `0644` | The clone key of `vaultkeeper`, encrypted with the passphrase. Gitignored in the vault. |
-| `<deploy folder>/<daemon>-grants*.yaml` | deployer | The grants of a client. `vaultkeeper` reads them through the mode bits for others: give the deploy root and each deploy folder `o+x`, and each grants file `o+r`. |
-
-The `.cred` files are useless without the TPM of the target host. Do not back them up. To recover, enrol `vaultkeeper` again.
+| `/opt/gustaw-hostops/` | root, not writable by others | Code and venv of the daemon. Readable by all users, so that a host scan covers it. |
+| User and group `gustaw` | system user, locked password, home `0750` | The user of the client containers and the group of the socket. `packaging/create-user.sh` makes them. The package owns them. |
+| `/etc/gustaw-hostops/hostops.yaml` | root | The configuration. |
+| `/etc/systemd/system/gustaw-hostops.service`, `gustaw-hostops.socket` | root | The units. |
+| `/etc/tmpfiles.d/gustaw-hostops.conf` | root | The tmpfiles entry of `/run/gustaw`. |
+| `/run/gustaw/` | root:gustaw, `0750` | The folder of the sockets of the gustaw host daemons. The socket `hostops.sock` has mode `0660` and group `gustaw`. |
+| `/var/lib/gustaw-hostops/exports/` | root, `0700` | The image tar files of `containers.run`. |
+| `<deploy folder>/hostops-grants*.yaml` | deployer | The grants of a client. |
 
 ### 8.4 Audit line
 
-One journald line for each request: `AUDIT <JSON object>` on stdout of the daemon. The object has these keys:
+`peercred-rpc` writes one journald line for each request: `AUDIT <JSON object>` on stdout of the daemon. The
+object has the keys `time`, `daemon`, `op`, `caller`, `details` and `result`. `hostops` adds these details:
 
-- `time`: the UTC time, e.g. `2026-11-27T10:00:00.000000Z`;
-- `daemon` and `op`;
-- `caller`: deploy folder, service, container ID and image ID, or `null` for a caller that is not identified;
-- `details`:
-  - for `get`: the vault and the entry ID. Do not write the system name;
-  - for `hostops`: the power arguments, the free arguments that are not secret, and the exit code of a job or a container;
-  - for a refusal or a failure: the reason;
-- `result`: `allowed`, `refused` or `failed`.
+- the power arguments and the free arguments that are not secret;
+- the exit code of a job or a container, and `reboot_required` of an apt job;
+- for a refusal or a failure: the reason.
 
-The line never contains a secret, an `env` value or a system name.
+The line never contains an `env` value.
 
 ## 9. Deployment
 
@@ -632,104 +446,88 @@ Deployment and configuration: [README.md](../README.md).
 
 | Item | Value |
 | --- | --- |
-| Hardware | ASUS NUC 15 (NUC15CRSU5), Intel Core Ultra 5 225H, 30 GiB RAM, TPM 2.0 (`/dev/tpm0`, `/dev/tpmrm0`) |
-| Firmware | UEFI with Secure Boot on |
+| Hardware | ASUS NUC 15 (NUC15CRSU5), Intel Core Ultra 5 225H, 30 GiB RAM |
 | OS | Ubuntu 26.04.1 LTS, kernel 7.0 |
 | systemd | 259 |
 | Container runtime | Docker 29.1.3, containerd image store, cgroup v2 with the systemd driver |
-| Disk | No full-disk encryption. Unencrypted swap file. |
 | `/proc` | Mounted without `hidepid` |
 
 ### 9.2 Units
 
 | Unit | User | Main settings |
 | --- | --- | --- |
-| `gustaw-vaultkeeper.service` | root | `CapabilityBoundingSet=` (empty), `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=tmpfs`, `PrivateTmp=yes`, `SystemCallFilter=@system-service`, `IPAddressDeny=any`, `LimitCORE=0`, `LimitMEMLOCK=infinity`, `MemoryMax=` of `VAULTKEEPER_MEMORY_MAX` (1 GiB). The drop-in of `install.sh` adds `BindReadOnlyPaths=` of each vault clone to a path outside `/home`. It adds one `LoadCredentialEncrypted=credstore.<recipient>:/etc/credstore.encrypted/credstore.<recipient>.cred`. It adds `BindReadOnlyPaths=` of `<deployer home>/containers` at the same path. |
 | `gustaw-hostops.service` | root | `CapabilityBoundingSet=CAP_DAC_READ_SEARCH`, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=read-only`, `StateDirectory=gustaw-hostops` with mode `0700`, `PrivateTmp=yes`, `SystemCallFilter=@system-service`, `IPAddressDeny=any`, `LimitCORE=0`. The slow operations run in transient units without this hardening. |
-| `gustaw-vaultkeeper.socket`, `gustaw-hostops.socket` | — | Make the socket of each daemon: `SocketMode=0660`, `SocketGroup=gustaw`. The socket stays when its daemon restarts. |
+| `gustaw-hostops.socket` | — | Makes the socket `/run/gustaw/hostops.sock`: `SocketMode=0660`, `SocketGroup=gustaw`. The socket stays when the daemon restarts. |
 
-Both service units also set `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`, `ProtectKernelLogs=yes`, `ProtectControlGroups=yes`, `ProtectClock=yes`, `ProtectHostname=yes`, `RestrictNamespaces=yes`, `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`, `UMask=0077`, `RestrictAddressFamilies=AF_UNIX` and `SystemCallArchitectures=native`.
+The service unit also sets `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`,
+`ProtectKernelLogs=yes`, `ProtectControlGroups=yes`, `ProtectClock=yes`, `ProtectHostname=yes`,
+`RestrictNamespaces=yes`, `RestrictRealtime=yes`, `RestrictSUIDSGID=yes`, `LockPersonality=yes`, `UMask=0077`,
+`RestrictAddressFamilies=AF_UNIX` and `SystemCallArchitectures=native`.
 
-`vaultkeeper`:
-
-- `ProtectHome=tmpfs` gives the unit an empty `/home`. The unit sees only the bind of `<deployer home>/containers`, at the same path. The grants files are at the paths of the compose labels, thus the path must not change. The user `gustaw` never deploys: its home has no deploy root.
-- The unit has no capabilities. Thus it reads the grants only through the mode bits for others: `o+x` on the deploy root and on each deploy folder, `o+r` on each grants file. The umask `0002` of the deployer gives these bits.
-- The daemon calls `prctl(PR_SET_DUMPABLE, 0)` and `mlockall(MCL_CURRENT | MCL_FUTURE)` at the start, before it reads a secret. If a call fails, the daemon stops. `mlockall` needs `LimitMEMLOCK=infinity`.
-- `mlockall` locks the complete stack of each thread. `VAULTKEEPER_MEMORY_MAX` (1 GiB) fits `CONNECTIONS_MAX` (64) connection threads with a margin.
-
-`hostops`:
-
-- `CAP_DAC_READ_SEARCH` lets it read the grants files, the compose files, the env files and `deploy.sh` of other users. `ProtectHome=read-only` lets it see them.
-
-The containers mount `/run/gustaw` read-only. A read-only mount does not prevent a connection to a socket.
+- `CAP_DAC_READ_SEARCH` lets `hostops` read the grants files, the compose files, the env files and `deploy.sh` of
+  other users. `ProtectHome=read-only` lets it see them.
+- The containers mount `/run/gustaw` read-only. A read-only mount does not prevent a connection to a socket.
 
 ### 9.3 Dependencies
 
 | Dependency | Container | Use |
 | --- | --- | --- |
-| Python 3, own venv | both | Runtime |
-| `credstore` of maya-agent-kit, with the `systemd-creds` provider | vaultkeeper | Vault access |
-| `systemd-creds`, TPM2 library (`libtss2-rc`) | vaultkeeper | Decryption of the key passphrases |
-| Docker Engine API | both | Peer identification, grants check, operations |
-| PyYAML (`safe_load` only) | both | Grants files, compose files, configuration |
-| `cryptography` | vaultkeeper | The cryptography of `credstore` |
-| Docker SDK for Python | both | Engine API |
+| Python 3.11 or later, own venv | hostops, client library | Runtime |
+| `peercred-rpc` | hostops | RPC server, peer identification, grants loader, audit log |
+| Docker Engine API | hostops | Operations |
+| Docker SDK for Python | hostops | Engine API |
+| PyYAML (`safe_load` only) | hostops | Compose files, configuration |
 | `systemd-run` | hostops | Transient units |
 
 ### 9.4 Test phases
 
 | Phase | Folder or tool |
 | --- | --- |
-| Static analysis | mypy on `src/` and `tests/` |
+| Static analysis | mypy on `src/`, `tests/` and `conftest.py` |
 | Unit and component tests | `tests/` |
 | QAS tests | `tests/qas/` |
 | Manual tests | [STP.md](STP.md), section 6 |
 
+A test with the marks `target` and `target_safe_parents` needs a test folder with safe parents: no link, no
+write access for other users, and the owner root or the user of the test. `conftest.py` skips these tests if the
+parent check of the path guard refuses the test folder.
+
 ## 10. Architecture decisions
 
-The project has no ADRs. The decisions are in [ADL.md](ADL.md).
+- ADR-20261209-credential_store_and_split, in the folder `adr/` of the repository `maya-auth`: the credential
+  store, the JSON-RPC daemons, the separate repositories and the packages.
+- The other decisions are in [ADL.md](ADL.md).
 
 ## 11. Open issues
 
-The open work is in the [GitHub issues](https://github.com/npstash/gustaw_vaultkeeper/issues) of the repository.
-
-- The enrol command of the vault tool approves at once if a clone key in the vault home or a typed passphrase opens the vault. Step 8 of flow 7.5 then gives an approved enrolment, not a request. Not decided: keep this, or make the step give only a request ([#1](https://github.com/npstash/gustaw_vaultkeeper/issues/1)).
-
-- Changes outside this project:
-  - Install the TPM2 library on the target host (`libtss2-rc`). `systemd-analyze has-tpm2` gives `partial` without it ([#11](https://github.com/npstash/gustaw_vaultkeeper/issues/11)).
-- Verified on the target host:
-  - A connection to a socket through a read-only bind mount works, from a systemd unit and from a container.
-  - A unit with root, an empty capability set, `ProtectHome=yes`, `ProtectSystem=strict`, `SystemCallFilter=@system-service` and `IPAddressDeny=any` reads a `BindReadOnlyPaths=` of a vault clone under `/home`. It reads files of mode `0664`, but not of mode `0600`. It cannot see `/home`. It can use the Docker API.
-  - `docker update` cannot change the labels of a container.
 - Verify after the installation:
-  - A host scan as `gustaw` finds almost the same packages as a scan as root (STP M-04, [#12](https://github.com/npstash/gustaw_vaultkeeper/issues/12)).
-  - `vaultkeeper` with `ProtectHome=tmpfs` reads the grants files through the bind of `<deployer home>/containers` ([#13](https://github.com/npstash/gustaw_vaultkeeper/issues/13)).
-  - The memory of `vaultkeeper` stays below `VAULTKEEPER_MEMORY_MAX` (1 GiB) with `CONNECTIONS_MAX` (64) connections ([#14](https://github.com/npstash/gustaw_vaultkeeper/issues/14)).
-  - The output of `run-container` reaches the caller with the log driver `none` ([#15](https://github.com/npstash/gustaw_vaultkeeper/issues/15)).
-  - `hostops` logs no warning about `root_bind_unsafe` at its start: `/run` is a separate mount in its unit, and the sockets are in `/run` ([#16](https://github.com/npstash/gustaw_vaultkeeper/issues/16)).
-  - `apt-get update` waits for the lock of the package lists with `DPkg::Lock::Timeout` ([#17](https://github.com/npstash/gustaw_vaultkeeper/issues/17)).
+  - The output of `containers.run` reaches the caller with the log driver `none`.
+  - `hostops` logs no warning about `root_bind_unsafe` at its start: `/run` is a separate mount in its unit, and
+    the sockets are in `/run`.
+  - `apt-get update` waits for the lock of the package lists with `DPkg::Lock::Timeout`.
+  - A host scan as `gustaw` finds almost the same packages as a scan as root (STP M-03).
 - Known limits:
-  - The checks of the owner and the write bits do not read POSIX ACLs. An ACL can give write access to another user. Do not set ACLs on the deploy folders, the grants files, the compose files, the env files and `deploy.sh`.
+  - The checks of the owner and the write bits do not read POSIX ACLs. An ACL can give write access to another
+    user. Do not set ACLs on the deploy folders, the grants files, the compose files, the env files and
+    `deploy.sh`.
 
 ## 12. Default values
 
 | Name | Default | Unit | Configuration key | Meaning |
 | --- | --- | --- | --- | --- |
-| `REQUEST_SIZE_MAX` | 65536 | bytes | n/a (constant) | Largest request line of both daemons |
-| `READ_FILE_SIZE_MAX` | 1048576 | bytes | n/a (constant) | Largest file of `read-container-file` |
-| `RUN_MEMORY_MAX` | 2147483648 | bytes | n/a (constant) | Memory limit of a container of `run-container` |
-| `RUN_PIDS_MAX` | 256 | processes | n/a (constant) | Process limit of a container of `run-container` |
-| `RUN_CPUS_MAX` | 2 | CPUs | n/a (constant) | CPU limit of a container of `run-container` (`NanoCpus`) |
-| `RUN_CONCURRENT_MAX` | 1 | containers | n/a (constant) | Running containers of `run-container` for each caller |
-| `RUN_TIMEOUT_DEFAULT` | 900 | s | n/a (constant) | Timeout of `run-container` when the request gives none |
-| `VAULTKEEPER_MEMORY_MAX` | 1073741824 | bytes | `MemoryMax=` of the unit | Memory limit of the `vaultkeeper` unit |
-| `CONNECTION_IDLE_TIMEOUT_S` | 60 | s | n/a (constant) | Time limit of one request line, from its start |
-| `CONNECTIONS_MAX` | 64 | connections | n/a (constant) | Connections of one daemon at the same time |
-| `CALLER_CONNECTIONS_MAX` | 16 | connections | n/a (constant) | Connections of one caller container at the same time |
-| `GRANTS_FILE_SIZE_MAX` | 1048576 | bytes | n/a (constant) | Largest grants file |
-| `COMPOSE_FILE_SIZE_MAX` | 1048576 | bytes | n/a (constant) | Largest compose file or env file of `update-compose-services` |
+| `READ_FILE_SIZE_MAX` | 1048576 | bytes | n/a (constant) | Largest file of `containers.read_file` |
+| `RUN_MEMORY_MAX` | 2147483648 | bytes | n/a (constant) | Memory limit of a container of `containers.run` |
+| `RUN_PIDS_MAX` | 256 | processes | n/a (constant) | Process limit of a container of `containers.run` |
+| `RUN_CPUS_MAX` | 2 | CPUs | n/a (constant) | CPU limit of a container of `containers.run` (`NanoCpus`) |
+| `RUN_CONCURRENT_MAX` | 1 | containers | n/a (constant) | Running containers of `containers.run` for each caller |
+| `RUN_TIMEOUT_DEFAULT` | 900 | s | n/a (constant) | Timeout of `containers.run` when the request gives none |
+| `REQUEST_SIZE_MAX` | 65536 | bytes | `limits.request_size_max` | Largest request line |
+| `CONNECTION_IDLE_TIMEOUT_S` | 60 | s | `limits.idle_timeout_s` | Time limit of one request line, from its start |
+| `CONNECTIONS_MAX` | 64 | connections | `limits.connections_max` | Connections of the daemon at the same time |
+| `CALLER_CONNECTIONS_MAX` | 16 | connections | `limits.caller_connections_max` | Connections of one caller container at the same time |
+| `GRANTS_FILE_SIZE_MAX` | 1048576 | bytes | `limits.grants_file_size_max` | Largest grants file |
+| `COMPOSE_FILE_SIZE_MAX` | 1048576 | bytes | n/a (constant) | Largest compose file or env file of `compose.update_services` |
 | `JOB_TIMEOUT_S` | 3600 | s | n/a (constant) | `RuntimeMaxSec=` of a transient unit of `hostops` |
-| `JOB_OUTPUT_MAX` | 1048576 | bytes | n/a (constant) | End of the job output in the response of a host job |
-| `STOP_TIMEOUT_S` | 10 | s | n/a (constant) | Wait of a stop or restart of `control-container` before Docker kills the container |
-| `EVENTS_RETRY_S` | 5 | s | n/a (constant) | Wait before the daemon opens the Docker events stream again |
-| `APT_LOCK_TIMEOUT_S` | 900 | s | n/a (constant) | Wait of apt for a lock of apt or `dpkg` in `upgrade-packages` and `autoremove-packages` (`DPkg::Lock::Timeout`) |
+| `JOB_OUTPUT_MAX` | 1048576 | bytes | n/a (constant) | End of the job output in the result of a host job |
+| `STOP_TIMEOUT_S` | 10 | s | n/a (constant) | Wait of a stop or restart of `containers.control` before Docker kills the container |
+| `APT_LOCK_TIMEOUT_S` | 900 | s | n/a (constant) | Wait of apt for a lock of apt or `dpkg` in `packages.upgrade` and `packages.autoremove` (`DPkg::Lock::Timeout`) |

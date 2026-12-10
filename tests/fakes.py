@@ -1,94 +1,20 @@
-"""Test doubles: Docker Engine, peer credentials and /proc, the systemd job runner, and the credstore fake.
-
-The credstore fake is the verified fake of maya-agent-kit (tools/auth/src/credstore_fake.py, rule tests-and-ci).
-"""
+"""Test doubles of hostops: the Docker Engine, the runner of systemd-run and an audit sink."""
 from __future__ import annotations
 
-import importlib
 import io
-import os
 import queue
-import socket
-import sys
 import tarfile
 import threading
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol, cast
 
-from gustaw_vaultkeeper.audit import AuditLog
-from gustaw_vaultkeeper.constants import COMPOSE_FOLDER_LABEL, COMPOSE_SERVICE_LABEL
-from gustaw_vaultkeeper.dependencies import DependencyError, find
-from gustaw_vaultkeeper.docker_engine import DockerEngine, EngineError, EventStream
-from gustaw_vaultkeeper.identity import ContainerInfo, Identity
-from gustaw_vaultkeeper.peer import PeerCredentials, PeerSource
-from gustaw_vaultkeeper.protocol import JsonObject, Refused
-from gustaw_vaultkeeper.vaultkeeper.vault_reader import VaultStore
+from peercred_rpc import AuditSink
 
-PROJECT = Path(__file__).resolve().parent.parent
+from gustaw_hostops.constants import COMPOSE_FOLDER_LABEL, COMPOSE_SERVICE_LABEL
+from gustaw_hostops.docker_engine import DockerEngine, EngineError, EventStream, JsonObject
+
 CALLER_ID = "c" * 64
 OTHER_ID = "d" * 64
-
-
-# -- credstore ---------------------------------------------------------------------------------
-
-class FakeStoreApi(Protocol):
-    """The part of credstore_fake.Store that the tests use."""
-
-    def set_system(self, system: str, url: str | None = None, authority_info: list[str] | None = None,
-                   secrets: dict[str, str] | None = None) -> object: ...
-
-    def open(self) -> None: ...
-
-    def get_credential(self, system: str) -> object: ...
-
-    def entry_id(self, system: str) -> str: ...
-
-
-class FakeCredstoreModule(Protocol):
-    def Store(self, vault_home: Path, *, recipient: str | None = None, access_log: bool = True) -> FakeStoreApi: ...  # noqa: N802
-
-
-def credstore_fake() -> FakeCredstoreModule:
-    """credstore_fake of maya-agent-kit. A missing maya-agent-kit fails the test (rule tests-and-ci)."""
-    try:
-        src = find("maya-agent-kit", start=PROJECT) / "tools" / "auth" / "src"
-    except DependencyError as exc:
-        raise AssertionError(f"maya-agent-kit is not found: run setup.sh of the workspace. {exc}") from None
-    if str(src) not in sys.path:
-        sys.path.insert(0, str(src))
-    return cast(FakeCredstoreModule, importlib.import_module("credstore_fake"))
-
-
-@dataclass
-class CountingFactory:
-    """A StoreFactory with the credstore fake. It counts the Store objects that it makes."""
-
-    module: FakeCredstoreModule
-    calls: list[tuple[Path, str]] = field(default_factory=list)
-
-    def __call__(self, home: Path, recipient: str) -> VaultStore:
-        self.calls.append((home, recipient))
-        return cast(VaultStore, self.module.Store(home, recipient=recipient, access_log=False))
-
-
-def make_vault(home: Path, systems: Mapping[str, Mapping[str, str]]) -> FakeStoreApi:
-    """A test vault: a vault.json file for the modification time, and the systems in the credstore fake."""
-    home.mkdir(parents=True, exist_ok=True)
-    (home / "vault.json").write_text('{"format": 2, "entries": {}}\n')
-    store = credstore_fake().Store(home)
-    for name, secrets in systems.items():
-        store.set_system(name, url=f"https://{name.lower().replace(' ', '-')}.example", secrets=dict(secrets))
-    return store
-
-
-def touch_vault(home: Path) -> None:
-    """A change of vault.json, as after a git pull: other content and a later modification time."""
-    path = home / "vault.json"
-    path.write_text(path.read_text() + " ")
-    info = path.stat()
-    os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
 
 
 # -- Docker -----------------------------------------------------------------------------------
@@ -102,6 +28,10 @@ class FakeEventStream(EventStream):
 
     def push(self, event: JsonObject) -> None:
         self._queue.put(event)
+
+    def stop(self) -> None:
+        """The Docker events stop: the iteration ends while the client is connected."""
+        self._queue.put(None)
 
     def __iter__(self) -> Iterator[JsonObject]:
         while True:
@@ -152,9 +82,6 @@ class FakeDockerEngine(DockerEngine):
                            "CapDrop": cap_drop or [], "GroupAdd": group_add},
             "Config": {"Labels": dict(labels), "Env": env or [], "User": user}, "Mounts": mounts or [],
         }
-
-    def add_caller(self, folder: str, service: str = "svc", cid: str = CALLER_ID) -> None:
-        self.add_container(cid, service, compose_labels(folder, service))
 
     # DockerEngine
     def inspect_container(self, ref: str) -> JsonObject | None:
@@ -263,50 +190,16 @@ class FakeDockerEngine(DockerEngine):
         return stream
 
 
-# -- peers ------------------------------------------------------------------------------------
-
-def docker_cgroup(cid: str) -> str:
-    return f"0::/system.slice/docker-{cid}.scope\n"
-
-
-class FakePeerSource(PeerSource):
-    """The kernel for each connection: the same peer, with a cgroup file and a pidfd state."""
-
-    def __init__(self, pid: int = 4242, uid: int = 1000, gid: int = 1000, cgroup: str = docker_cgroup(CALLER_ID),
-                 alive: bool = True, has_credentials: bool = True) -> None:
-        self.pid, self.uid, self.gid = pid, uid, gid
-        self.cgroup_text = cgroup
-        self.is_alive = alive
-        self.has_credentials = has_credentials
-        self.released: list[int] = []
-
-    def credentials(self, conn: socket.socket) -> PeerCredentials:
-        if not self.has_credentials:
-            raise Refused("no peer credentials")
-        return PeerCredentials(self.pid, self.uid, self.gid, 99)
-
-    def cgroup(self, pid: int) -> str:
-        return self.cgroup_text
-
-    def alive(self, pidfd: int) -> bool:
-        return self.is_alive
-
-    def release(self, peer: PeerCredentials) -> None:
-        self.released.append(peer.pidfd)
-
-
-def identity(folder: str, service: str = "svc", uid: int = 1000, gid: int = 1000) -> Identity:
-    return Identity(ContainerInfo(CALLER_ID, "sha256:" + "1" * 64, folder, service), uid, gid)
-
-
 # -- other ------------------------------------------------------------------------------------
 
-class AuditLines:
-    """An audit log that keeps its lines."""
+class AuditLines(AuditSink):
+    """An audit sink that keeps its lines."""
 
-    def __init__(self, daemon: str) -> None:
+    def __init__(self) -> None:
         self.lines: list[str] = []
-        self.log = AuditLog(daemon, self.lines.append)
+
+    def write(self, line: str) -> None:
+        self.lines.append(line)
 
 
 class FakeJobs:

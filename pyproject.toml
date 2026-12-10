@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gustaw-hostops-client"
-version = "1.0.0"
+version = "0.0.1"
 description = "Client of the host operation protocol of the daemon hostops (JSON-RPC 2.0 over a Unix socket)."
 readme = "README.md"
 requires-python = ">=3.11"

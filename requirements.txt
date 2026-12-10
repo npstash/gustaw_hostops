@@ -1,5 +1,5 @@
 # Pinned runtime dependencies of the daemon. The wheel of peercred-rpc comes from its GitHub release.
-peercred-rpc @ https://github.com/npstash/peercred-rpc/releases/download/peercred-rpc-v1.0.0/peercred_rpc-1.0.0-py3-none-any.whl
+peercred-rpc @ https://github.com/npstash/peercred-rpc/releases/download/peercred-rpc-v0.0.1/peercred_rpc-0.0.1-py3-none-any.whl
 PyYAML==6.0.3
 docker==7.2.0
 # pip of the venv seed (python3 -m venv) is older: this pin upgrades it.

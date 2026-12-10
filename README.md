@@ -121,7 +121,7 @@ Install the wheel `gustaw-hostops-client` from its GitHub release. Put this line
 client project:
 
 ```text
-gustaw-hostops-client @ https://github.com/npstash/gustaw_hostops/releases/download/gustaw-hostops-client-v1.0.0/gustaw_hostops_client-1.0.0-py3-none-any.whl
+gustaw-hostops-client @ https://github.com/npstash/gustaw_hostops/releases/download/gustaw-hostops-client-v0.0.1/gustaw_hostops_client-0.0.1-py3-none-any.whl
 ```
 
 Make a client with a preset:

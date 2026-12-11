@@ -1,4 +1,4 @@
-"""Unit tests of the configuration file, the configuration example and the systemd files."""
+"""Unit tests of the configuration file and the systemd files."""
 from __future__ import annotations
 
 import configparser
@@ -49,9 +49,23 @@ def test_invalid_config_is_refused(text: str) -> None:
         parse_config(text)
 
 
-def test_config_example_is_valid() -> None:
-    config = parse_config((PROJECT / "config" / "hostops.example.yaml").read_text())
-    assert config.deploy_root == "/home/<deployer>/containers" and config.server_config().socket_path is None
+def test_config_with_each_key_is_valid() -> None:
+    config = parse_config("deploy_root: /home/deployer/containers\n"
+                          "grants_folder: '{deploy_root}/{project}/{service}'\n"
+                          "socket: /run/gustaw/hostops.sock\n"
+                          "exports: /srv/exports\n"
+                          "docker_url: unix:///var/run/docker.sock\n"
+                          "limits:\n"
+                          "  request_size_max: 1024\n"
+                          "  connections_max: 8\n"
+                          "  caller_connections_max: 2\n"
+                          "  idle_timeout_s: 5\n"
+                          "  grants_file_size_max: 2048\n")
+    server = config.server_config()
+    assert server.grants.folder == "{deploy_root}/{project}/{service}" and config.docker_url == "unix:///var/run/docker.sock"
+    assert server.socket_path == "/run/gustaw/hostops.sock" and config.exports == Path("/srv/exports")
+    assert server.limits == Limits(request_size_max=1024, connections_max=8, caller_connections_max=2,
+                                   idle_timeout_s=5.0, grants_file_size_max=2048)
 
 
 def test_methods_are_the_methods_of_the_protocol() -> None:

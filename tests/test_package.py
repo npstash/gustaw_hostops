@@ -56,7 +56,6 @@ def expected_files() -> set[str]:
         "/usr/lib/systemd/system/gustaw-hostops.service",
         "/usr/lib/systemd/system/gustaw-hostops.socket",
         "/usr/lib/tmpfiles.d/gustaw-hostops.conf",
-        f"/usr/share/doc/{PACKAGE}/hostops.example.yaml",
         f"/usr/share/doc/{PACKAGE}/copyright",
     }
 
@@ -105,8 +104,8 @@ def test_maintainer_scripts(scripts: Path) -> None:
                  "systemctl restart $UNITS"):
         assert line in postinst, line
     assert "CONFIG=/etc/gustaw-hostops/hostops.yaml" in postinst
-    # The steps without a configuration name the example; the script never writes a deploy root.
-    assert "/usr/share/doc/gustaw-hostops/hostops.example.yaml $CONFIG" in postinst
+    # The steps without a configuration name the documentation of the keys; the script never writes a deploy root.
+    assert "Write $CONFIG with the keys of section 8.3" in postinst and "example" not in postinst
     assert "deploy_root:" not in postinst
     # pip runs after the venv, and the user exists before the tmpfiles entry needs its group.
     assert postinst.index("python3 -m venv") < postinst.index("pip install") < \

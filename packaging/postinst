@@ -46,9 +46,10 @@ if [ -f "$CONFIG" ]; then
 else
     cat <<MSG
 gustaw-hostops: the configuration $CONFIG does not exist. The units stay disabled. Do these steps:
-  1. install -D -m 0644 /usr/share/doc/gustaw-hostops/hostops.example.yaml $CONFIG
-  2. Set deploy_root in $CONFIG to the deploy root of the deployer.
-  3. systemctl enable --now $UNITS
+  1. Write $CONFIG with the keys of section 8.3 "Configuration and files on the target host"
+     of the design: https://github.com/npstash/gustaw_hostops/blob/main/sdd/DESIGN.md
+     Only deploy_root is required: the deploy root of the deployer.
+  2. systemctl enable --now $UNITS
 MSG
 fi
 exit 0

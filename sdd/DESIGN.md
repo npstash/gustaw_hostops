@@ -130,9 +130,11 @@ flowchart TD
   - Each call opens its own connection and sends one request.
   - A stream method gives a stream object: an iterator of the notifications, then the exit code of
     `containers.run`. A close of the stream closes the connection.
-  - Each error is a `HostOpsError`. The error class gives the JSON-RPC error code, a transport error or a
+  - Each error is a `HostOpsError`: `NotGrantedError`, `FailedError`, `InvalidParamsError`, `TransportError` or
+    `ProtocolError`. The error class gives the JSON-RPC error code, a transport error or a
     protocol error.
   - The client has time limits for the connection, the request methods, the jobs and the runs.
+- The client has no dependencies. It does not use the code of `hostops`.
 - **Fake:** `gustaw_hostops_client.fake`: a fake client on an in-memory host state. It checks the parameters as
   the daemon does. The contract tests run the same tests against the fake and against the real client with
   `hostops`.
@@ -141,8 +143,7 @@ flowchart TD
 
 ### 6.1 Container interfaces
 
-The protocol document [hostops.openrpc.json](../hostops.openrpc.json) defines each method, its parameters, its
-result and its errors. This section adds the behaviour of `hostops` that the document leaves open.
+The protocol document `hostops.openrpc.json` defines each method, its parameters, its result and its errors. This section adds the behaviour of `hostops` that the document leaves open.
 
 These rules apply to each method:
 
@@ -158,6 +159,12 @@ These rules apply to each method:
   parameters before the grants.
 - Give `-32002` to a granted request that the daemon cannot do, e.g. a Docker error.
 
+A client service needs these settings:
+
+- Run the container as `gustaw`, with `no-new-privileges` and a read-only root file system.
+- Mount `/run/gustaw` read-only at `/run/gustaw`.
+- Open its own connection for each call. Keep the connection of a stream method open until the end of the stream.
+
 | Container | Method | Description |
 | --- | --- | --- |
 | hostops | `containers.list` | Return the containers of the host, also the stopped ones. Remove `Env` at each depth. The grant `{}` allows the method. |
@@ -167,7 +174,7 @@ These rules apply to each method:
 | hostops | `containers.run` | Create and start a container, send its stdout and stderr, then give its exit code. See flow 7.2. |
 | hostops | `containers.read_file` | Return the content of one file in a container, up to `READ_FILE_SIZE_MAX` (1 MiB). The grant entry gives a (container, path) pair. The path must be absolute and normalized. Refuse a path that is not a regular file, e.g. a link. |
 | hostops | `compose.update_services` | Pull the images of the services of a compose project and recreate the services from the compose files of the project. The grant entry gives a project, or `*` for all projects. Run two transient units: `docker compose pull`, then `docker compose up --detach --no-deps` if the pull succeeds. The option `--no-deps` keeps the other services of the project as they are. See "Compose projects" below. |
-| hostops | `deploy.run_script` | Run `<folder>/deploy.sh` of a deploy folder. The grant entry gives the folder. Start the script as root in a transient unit. The script runs itself again as the owner of the folder (the `deploy.sh` template of the docker-deployment rule). See "Deploy scripts" below. |
+| hostops | `deploy.run_script` | Run `<folder>/deploy.sh` of a deploy folder. The grant entry gives the folder. Start the script as root in a transient unit. The script runs itself again as the owner of the folder. See "Deploy scripts" below. |
 | hostops | `packages.upgrade` | Run `apt-get update`, then `apt-get install --only-upgrade -y` for the requested packages, in one transient unit. Run the install only if the update succeeds. Use the apt options of "Package jobs" below. The grant `{}` allows the method. Give the exit code, the output and `reboot_required`. |
 | hostops | `packages.autoremove` | Run `apt-get autoremove --purge -y` in a transient unit. It removes each package that apt marks as removable, e.g. old kernels. Use the apt options of "Package jobs" below. The grant `{}` allows the method. Give the exit code, the output and `reboot_required`. |
 
@@ -298,8 +305,7 @@ The script runs as root. Thus the method checks the folder and `deploy.sh` with 
 
 ### 7.1 Caller identification and grants
 
-`peercred-rpc` identifies the caller of each connection and reads its grants. Its README describes the steps.
-`hostops` gives it these values:
+`peercred-rpc` identifies the caller of each connection and reads its grants. `hostops` gives it these values:
 
 - The daemon name `hostops`: the grants files are `hostops-grants.yaml` and `hostops-grants.override.yaml`.
 - The refused label `gustaw.hostops.caller`: a container that `hostops` created cannot call `hostops`.
@@ -308,6 +314,15 @@ The script runs as root. Thus the method checks the folder and `deploy.sh` with 
 - A method with the grant form "flag" for `containers.list`, `images.list`, `packages.upgrade` and
   `packages.autoremove`. Each other method has a list of entries. `hostops` checks each entry when the server
   reads the grants file. An entry that is not valid makes the complete file not valid.
+
+`peercred-rpc` refuses each request of a caller in these cases:
+
+- The grants folder is not in `deploy_root`, is a link, or another user can write it.
+- A grants file is a link, belongs to a user other than the owner of the folder, or another user can write it.
+- A grants file is not valid, e.g. it has an unknown method.
+- A container has a writable mount of a grants file, of the grants folder or of a parent of it.
+
+A changed grants file takes effect at the next request.
 
 A process that `docker exec` starts in a container gets the identity of that container. Thus a caller needs
 `no-new-privileges` or no capabilities: a process that gets root in the container is refused.
@@ -399,38 +414,43 @@ packages.autoremove: {}
 
 ### 8.2 Requests and responses
 
-The protocol document [hostops.openrpc.json](../hostops.openrpc.json) gives each request, result, notification
-and error. A stream method sends the notifications `stream.data`, then the response. `containers.watch` has no
+The protocol document `hostops.openrpc.json` gives each request, result, notification and error. A stream method sends the notifications `stream.data`, then the response. `containers.watch` has no
 response, except the error `-32002`. The connection closes after a stream method.
 
 ### 8.3 Configuration and files on the target host
 
-The configuration file `/etc/gustaw-hostops/hostops.yaml`:
+The configuration file `/etc/gustaw-hostops/hostops.yaml` is a YAML mapping with these keys. Other keys are errors.
+The option `--config` of the daemon gives another file.
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `deploy_root` | required | The grants folder of each caller must be in this folder. |
-| `grants_folder` | `{deploy_folder}` | The pattern of the grants folder. See the README of `peercred-rpc`. |
-| `socket` | none | A path binds a new socket. Without it, the daemon takes the socket of the socket unit. |
-| `exports` | `/var/lib/gustaw-hostops/exports` | The folder of the image tar files. |
-| `docker_url` | `unix:///run/docker.sock` | The Docker Engine API. |
-| `limits` | see section 12 | The limits of the server. |
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `deploy_root` | yes | none | The grants folder of each caller must be in this folder: the deploy root of the deployer, e.g. `/home/<deployer>/containers`. An absolute normalized path. |
+| `grants_folder` | no | `{deploy_folder}` | The pattern of the grants folder of a caller. Fields: `{deploy_root}`, `{deploy_folder}`, `{project}`, `{service}`. `peercred-rpc` defines them. |
+| `socket` | no | none | An absolute normalized path binds a new socket, e.g. `/run/gustaw/hostops.sock`. Without it, the daemon takes the socket of the socket unit. |
+| `exports` | no | `/var/lib/gustaw-hostops/exports` | The folder of the image tar files of `containers.run`. The Docker Engine must see it. An absolute normalized path. |
+| `docker_url` | no | `unix:///run/docker.sock` | The Docker Engine API. |
+| `limits` | no | each limit has its default | The limits of the server: a mapping with the keys below. Each key is optional. |
+| `limits.request_size_max` | no | `REQUEST_SIZE_MAX` (65536 bytes) | Section 12. |
+| `limits.connections_max` | no | `CONNECTIONS_MAX` (64 connections) | Section 12. |
+| `limits.caller_connections_max` | no | `CALLER_CONNECTIONS_MAX` (16 connections) | Section 12. |
+| `limits.idle_timeout_s` | no | `CONNECTION_IDLE_TIMEOUT_S` (60 s) | Section 12. |
+| `limits.grants_file_size_max` | no | `GRANTS_FILE_SIZE_MAX` (1048576 bytes) | Section 12. |
 
 | Path | Owner, mode | Content |
 | --- | --- | --- |
 | `/opt/gustaw-hostops/` | root, not writable by others | Code (`src/`), `requirements.txt`, `packaging/create-user.sh` and venv (`.venv/`) of the daemon. Readable by all users, so that a host scan covers it. |
-| User and group `gustaw` | system user, locked password, home `0750` | The user of the client containers and the group of the socket. `packaging/create-user.sh` makes them. The package owns them. |
+| User and group `gustaw` | system user, locked password, home `0750` | The user of the client containers and the group of the socket. `packaging/create-user.sh` makes them. It stops if `gustaw` is in the group `docker`, `sudo` or `admin`. The package owns them. |
 | `/etc/gustaw-hostops/hostops.yaml` | root | The configuration. |
 | `/usr/lib/systemd/system/gustaw-hostops.service`, `gustaw-hostops.socket` | root | The units. |
 | `/usr/lib/tmpfiles.d/gustaw-hostops.conf` | root | The tmpfiles entry of `/run/gustaw`. A file of the same name in `/etc/tmpfiles.d/` replaces it. |
-| `/usr/share/doc/gustaw-hostops/hostops.example.yaml` | root | The configuration example. |
-| `/run/gustaw/` | root:gustaw, `0750` | The folder of the sockets of the gustaw host daemons. The socket `hostops.sock` has mode `0660` and group `gustaw`. |
+| `/run/gustaw/` | root:gustaw, `0750` | The folder of the sockets of the gustaw host daemons. This project owns it. Other daemons put their sockets into it through their configuration. The socket `hostops.sock` has mode `0660` and group `gustaw`. |
 | `/var/lib/gustaw-hostops/exports/` | root, `0700` | The image tar files of `containers.run`. |
 | `<deploy folder>/hostops-grants*.yaml` | deployer | The grants of a client. |
 
 ### 8.4 Audit line
 
-`peercred-rpc` writes one journald line for each request: `AUDIT <JSON object>` on stdout of the daemon. The
+`peercred-rpc` writes one journald line for each request: `AUDIT <JSON object>` on stdout of the daemon. Read the
+lines with `journalctl -u gustaw-hostops.service | grep AUDIT`. The
 object has the keys `time`, `daemon`, `op`, `caller`, `details` and `result`. `hostops` adds these details:
 
 - the power arguments and the free arguments that are not secret;
@@ -440,8 +460,6 @@ object has the keys `time`, `daemon`, `op`, `caller`, `details` and `result`. `h
 The line never contains an `env` value.
 
 ## 9. Deployment
-
-Deployment and configuration: [README.md](../README.md).
 
 ### 9.1 Target environment
 
@@ -497,10 +515,44 @@ The apt package `gustaw-hostops` installs `hostops`. `packaging/build-deb.sh` bu
 The postinst does not write the configuration: only the administrator gives `deploy_root`. Without systemd, e.g.
 in a container, the postinst does not use `systemctl`.
 
-The client library is the wheel `gustaw-hostops-client` of `pyproject.toml`. The workflow `release-client.yml`
-publishes it. A client project pins the wheel by the URL of its GitHub release.
+- `requirements.txt` pins the wheel of `peercred-rpc` by the URL of its GitHub release. pip in the postinst needs
+  access to github.com and pypi.org.
+- `packaging/build-deb.sh [OUT_DIR]` builds the package without root. The default `OUT_DIR` is `dist/`.
+
+Install the daemon on the target host with these steps:
+
+1. Add the apt source and install the package:
+
+   ```bash
+   echo 'deb [trusted=yes] https://npstash.github.io/apt stable main' | sudo tee /etc/apt/sources.list.d/npstash.list
+   sudo apt update
+   sudo apt install gustaw-hostops
+   ```
+
+2. Write `/etc/gustaw-hostops/hostops.yaml` with the keys of section 8.3. Give the deploy root of the deployer in
+   `deploy_root`.
+3. Enable and start the units: `sudo systemctl enable --now gustaw-hostops.socket gustaw-hostops.service`.
+4. Check the daemon with `systemctl status gustaw-hostops.service`.
+
+The client library is the wheel `gustaw-hostops-client` of `pyproject.toml`. A client project pins the wheel by the
+URL of its GitHub release in its `requirements.txt`.
+
+Each tag starts a release workflow. The releases are immutable.
+
+| Tag | Workflow | Release files |
+| --- | --- | --- |
+| `gustaw-hostops-vX.Y.Z` | `release-deb.yml` | `gustaw-hostops_X.Y.Z_all.deb`, `SHA256SUMS` |
+| `gustaw-hostops-client-vX.Y.Z` | `release-client.yml` | `gustaw_hostops_client-X.Y.Z-py3-none-any.whl`, `SHA256SUMS` |
+
+- The version of the tag must be the version of `packaging/VERSION` or of `pyproject.toml`.
+- Each workflow runs the tests on Python 3.12 and 3.14 first.
+- `release-deb.yml` installs the package in `ubuntu:24.04` and `ubuntu:26.04` containers, checks it and purges it.
+  It creates the release only after these checks.
 
 ### 9.5 Test phases
+
+`./run.sh test` makes the venv `.venv/`, installs the dependencies and runs the static analysis and the automatic
+tests.
 
 | Phase | Folder or tool |
 | --- | --- |
@@ -515,9 +567,8 @@ parent check of the path guard refuses the test folder.
 
 ## 10. Architecture decisions
 
-- ADR-20261209-credential_store_and_split, in the folder `adr/` of the repository `maya-auth`: the credential
-  store, the JSON-RPC daemons, the separate repositories and the packages.
-- The other decisions are in [ADL.md](ADL.md).
+- maya-auth defines the credential store and the JSON-RPC daemons. Each daemon has its own repository and package.
+- The decisions of this project are in [ADL.md](ADL.md).
 
 ## 11. Open issues
 

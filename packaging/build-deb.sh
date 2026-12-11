@@ -35,7 +35,6 @@ install -m 0755 "$dir/packaging/create-user.sh" "$opt/packaging/create-user.sh"
 install -m 0644 "$dir/systemd/gustaw-hostops.service" "$dir/systemd/gustaw-hostops.socket" \
     "$stage/usr/lib/systemd/system/"
 install -m 0644 "$dir/systemd/gustaw-hostops.tmpfiles.conf" "$stage/usr/lib/tmpfiles.d/$PACKAGE.conf"
-install -m 0644 "$dir/config/hostops.example.yaml" "$doc/hostops.example.yaml"
 install -m 0644 "$dir/LICENSE" "$doc/copyright"
 
 for script in postinst prerm postrm; do
